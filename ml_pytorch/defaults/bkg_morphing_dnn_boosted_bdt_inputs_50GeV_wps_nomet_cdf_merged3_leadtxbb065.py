@@ -34,7 +34,7 @@ dnn_input_variables = OrderedDict(
         "higgs2_reco_phi": ["HiggsSubLeading", "phi"],
         "higgs2_reco_mass": ["HiggsSubLeading", "mass"],
         # "higgs2_btag_dig": ["HiggsSubLeading", "btagBBTXbb"],
-        "higgs2_btag_cdf_wp": ["HiggsSubLeading", "btagBBTXbb_CDF_rescaled_WPs"],  # quantile-mapped, merged subleading WP index (1, 2, 3; txbb_cdf_max_wp = 3)
+        "higgs2_btag_cdf_wp": ["HiggsSubLeading", "btagBBTXbb_rescaled_wp"],  # quantile-mapped, merged subleading WP index (1, 2, 3; txbb_cdf_max_wp = 3)
         "higgs2_centrality": ["HiggsSubLeading", "centrality"],
         "higgs1_divHHmass": ["HiggsLeading", "divHHmass"],
         "higgs1byhiggs2pt": ["events", "HiggsLeadingByHiggsSubLeadingPt"],

@@ -5,7 +5,7 @@
 # (checked by loading both: same keys, order and values), and the same as `bkg_morphing_dnn_boosted_bdt_inputs_50GeV_wps_nomet_cdf_merged3_leadge`.
 # The only TXbb inputs are working-point indices (no continuous TXbb, no MET):
 #   higgs1_btag_wp      = HiggsLeading btagBBTXbb_5wp (nominal index of the leading Higgs, 1..5 after cut_sub_above_lead)
-#   higgs2_btag_cdf_wp  = HiggsSubLeading btagBBTXbb_CDF_rescaled_WPs (quantile-mapped subleading index, merged top bins: 1, 2, 3)
+#   higgs2_btag_cdf_wp  = HiggsSubLeading btagBBTXbb_rescaled_wp (quantile-mapped subleading index, merged top bins: 1, 2, 3)
 from collections import OrderedDict
 
 dnn_input_variables = OrderedDict(
@@ -42,7 +42,7 @@ dnn_input_variables = OrderedDict(
         "higgs2_reco_phi": ["HiggsSubLeading", "phi"],
         "higgs2_reco_mass": ["HiggsSubLeading", "mass"],
         # "higgs2_btag_dig": ["HiggsSubLeading", "btagBBTXbb"],
-        "higgs2_btag_cdf_wp": ["HiggsSubLeading", "btagBBTXbb_CDF_rescaled_WPs"],  # quantile-mapped, merged subleading WP index (1, 2, 3; txbb_cdf_max_wp = 3)
+        "higgs2_btag_cdf_wp": ["HiggsSubLeading", "btagBBTXbb_rescaled_wp"],  # quantile-mapped, merged subleading WP index (1, 2, 3; txbb_cdf_max_wp = 3)
         "higgs2_centrality": ["HiggsSubLeading", "centrality"],
         "higgs1_divHHmass": ["HiggsLeading", "divHHmass"],
         "higgs1byhiggs2pt": ["events", "HiggsLeadingByHiggsSubLeadingPt"],

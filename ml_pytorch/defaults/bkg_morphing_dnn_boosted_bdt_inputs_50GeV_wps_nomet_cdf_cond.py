@@ -26,7 +26,7 @@ dnn_input_variables = OrderedDict(
         "higgs1_reco_eta": ["HiggsLeading", "eta"],
         "higgs1_reco_phi": ["HiggsLeading", "phi"],
         # "higgs1_reco_mass": ["HiggsLeading", "mass"],
-        "higgs1_btag_cdf_wp": ["HiggsLeading", "btagBBTXbb_CDF_rescaled_WPs"],  # quantile-mapped WP index of the leading Higgs (by region)
+        "higgs1_btag_cdf_wp": ["HiggsLeading", "btagBBTXbb_rescaled_wp"],  # quantile-mapped WP index of the leading Higgs (by region)
         # "higgs1_btag_morph": ["HiggsLeading", "btagBBTXbb_morph"],
         "higgs1_centrality": ["HiggsLeading", "centrality"],
         "higgs2_reco_pt": ["HiggsSubLeading", "pt"],
@@ -34,7 +34,7 @@ dnn_input_variables = OrderedDict(
         "higgs2_reco_phi": ["HiggsSubLeading", "phi"],
         "higgs2_reco_mass": ["HiggsSubLeading", "mass"],
         # "higgs2_btag_dig": ["HiggsSubLeading", "btagBBTXbb"],
-        "higgs2_btag_cdf_wp": ["HiggsSubLeading", "btagBBTXbb_CDF_rescaled_WPs"],
+        "higgs2_btag_cdf_wp": ["HiggsSubLeading", "btagBBTXbb_rescaled_wp"],
         "higgs2_centrality": ["HiggsSubLeading", "centrality"],
         "higgs1_divHHmass": ["HiggsLeading", "divHHmass"],
         "higgs1byhiggs2pt": ["events", "HiggsLeadingByHiggsSubLeadingPt"],
