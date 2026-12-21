@@ -17,6 +17,8 @@ numerator is boosted_control_region_B.
 Usage:
     python compute_alpha.py <coffea_output_dir>
     ml_alpha -c <training config> [--json alpha.json] [--print]
+With a config with data_format npy, alpha is computed from the .npy matrices of npy_dir instead, with the cut
+cut_sub_above_lead of the config, i.e. on the events of the training (ml_pytorch/utils/npy_matrices.py).
 With -c, the coffea output directory is the first data_dirs of the config,
 the numerator region is the region of the class with lbl 0 (data,
 numerator) and the denominator region that of the class with lbl 1 (data,
@@ -120,18 +122,24 @@ def check_alpha(cfg, alpha, alpha_den, log=print):
     skipped (returns False); a data directory that does not exist, has no
     DATA/TT coffea outputs or lacks one of the regions raises an error.
     Returns True if the check passed."""
-    data_dirs = list(cfg.get("data_dirs", None) or [])
-    if not data_dirs:
-        log("WARNING: no data_dirs in the config: ttbar ratio not checked")
-        return False
-    in_dir = data_dirs[0]
-    if not os.path.isdir(in_dir):
-        raise FileNotFoundError(f"data_dirs {in_dir} of the config does not exist")
     num_region, den_region = morphing_regions(cfg)
-    try:
-        alphas = compute_alpha(in_dir, [num_region, den_region])
-    except SystemExit as e:  # compute_alpha exits if there are no files
-        raise FileNotFoundError(str(e)) from None
+    if cfg.get("data_format", None) == "npy":
+        from ml_pytorch.utils.npy_matrices import compute_alpha_npy
+
+        in_dir = cfg.npy_dir
+        alphas = compute_alpha_npy(cfg, [num_region, den_region])
+    else:
+        data_dirs = list(cfg.get("data_dirs", None) or [])
+        if not data_dirs:
+            log("WARNING: no data_dirs in the config: ttbar ratio not checked")
+            return False
+        in_dir = data_dirs[0]
+        if not os.path.isdir(in_dir):
+            raise FileNotFoundError(f"data_dirs {in_dir} of the config does not exist")
+        try:
+            alphas = compute_alpha(in_dir, [num_region, den_region])
+        except SystemExit as e:  # compute_alpha exits if there are no files
+            raise FileNotFoundError(str(e)) from None
     # both regions of the training must be in the outputs, also when alpha_den
     # is 0 and not checked
     for region in (num_region, den_region):
@@ -202,13 +210,19 @@ def main():
         cfg = OmegaConf.load(args.config)
         num_region, den_region = morphing_regions(cfg)
         regions = list(dict.fromkeys(regions + [num_region, den_region]))
-        if in_dir is None:
+        if in_dir is None and cfg.get("data_format", None) != "npy":
             in_dir = list(cfg.data_dirs)[0]
     elif args.print_values:
         parser.error("--print needs --config")
     in_dir = in_dir or "."
 
-    alphas = compute_alpha(in_dir, regions)
+    if args.config and cfg.get("data_format", None) == "npy":
+        from ml_pytorch.utils.npy_matrices import compute_alpha_npy
+
+        in_dir = cfg.npy_dir
+        alphas = compute_alpha_npy(cfg, [num_region, den_region])
+    else:
+        alphas = compute_alpha(in_dir, regions)
     for r in [num_region, den_region]:
         if r is not None and r not in alphas:
             sys.exit(f"Region {r} of the morphing not found in the outputs in {in_dir}")

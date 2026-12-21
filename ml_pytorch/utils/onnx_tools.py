@@ -97,7 +97,9 @@ def get_multiclass_ratio_model_tensor_onnx(onnx_model, b, alpha, alpha_den):
     return get_multiclass_weights_tensor_onnx(onnx_model, b, alpha, alpha_den)[1]
 
 
-def get_multiclass_weights_tensor_onnx(onnx_model, b, alpha, alpha_den):
+def get_multiclass_weights_tensor_onnx(
+    onnx_model, b, alpha, alpha_den, return_den_ratio=False
+):
     """Build the QCD-morphing weight tensors for a 4-node multiclass model:
     returns ``(w, w_clipped)``, computed from the same outputs of the model
     and with the same denominator, which differ only in the clipping of the
@@ -151,6 +153,11 @@ def get_multiclass_weights_tensor_onnx(onnx_model, b, alpha, alpha_den):
     This is the weight of a single model: the weights of several models
     (trainings or folds) are computed one by one with this function and then
     combined with combine_tensors (mean or median).
+
+    With ``return_den_ratio`` the fraction of the denominator left after the
+    ttbar subtraction, ``(r_1 - alpha_den * r_3) / r_1`` (1 = no ttbar, <= 0 =
+    only ttbar), is returned as a third tensor, for the cut ``min_den_ratio``
+    of build_multiclass_morphing_models.
     """
     inferred_model = onnx.shape_inference.infer_shapes(onnx_model)
 
@@ -207,6 +214,12 @@ def get_multiclass_weights_tensor_onnx(onnx_model, b, alpha, alpha_den):
         f"{r_0.type = !s}, {r_1.type = !s}, {r_2.type = !s}, {r_3.type = !s}, "
         f"{r.type = !s}, {r_clipped.type = !s}"
     )
+    if return_den_ratio:
+        den_ratio = op.div(
+            op.sub(r_1, op.mul(op.const(float(alpha_den), dtype="float32"), r_3)),
+            op.max([r_1, op.const(np.finfo(np.float32).tiny)]),
+        )
+        return r, r_clipped, den_ratio
     return r, r_clipped
 
 
@@ -273,6 +286,13 @@ def multiclass_weight_numpy(out, alpha, alpha_den, clip=True):
     if alpha_den:
         den = np.maximum(den, 0)
     return num / (den + RATIO_DEN_EPS)
+
+
+def multiclass_den_ratio_numpy(out, alpha_den):
+    """numpy reference of the den_ratio of get_multiclass_weights_tensor_onnx."""
+    return (out[:, 1] - alpha_den * out[:, 3]) / np.maximum(
+        out[:, 1], np.finfo(np.float32).tiny
+    )
 
 
 def get_score_tensor_onnx(onnx_model, b):
@@ -386,7 +406,13 @@ def _median(tensors):
 
 
 def build_multiclass_morphing_models(
-    onnx_models, n_features, alpha, alpha_den, event_split=False, merge="mean"
+    onnx_models,
+    n_features,
+    alpha,
+    alpha_den,
+    event_split=False,
+    merge="mean",
+    min_den_ratio=None,
 ):
     """Build the QCD-morphing weight models of the 4-node multiclass k-fold
     models ``onnx_models`` (ordered by fold), with the ttbar subtraction of
@@ -411,13 +437,28 @@ def build_multiclass_morphing_models(
     ``median_morphing_clipped`` (``med_w_clipped``),
     ``all_folds_morphing_clipped`` (``w_clipped_fold_<k>``) and
     ``event_morphing_clipped`` (``w_clipped``).
+
+    ``min_den_ratio`` (None = no cut): the weight is set to 0 in all these
+    models for the events whose median over the folds of
+    ``(r_1 - alpha_den * r_3) / r_1`` is <= ``min_den_ratio``. There the data of
+    the denominator region is (almost) only ttbar, the denominator goes to 0
+    and the weight diverges. The decision is taken once per event, not per
+    fold, so it is the same for every model.
     """
     k_folds = len(onnx_models)
     b = argument(Tensor(np.float32, ("N", n_features)))
     weights = [
-        get_multiclass_weights_tensor_onnx(m, b, alpha, alpha_den)
+        get_multiclass_weights_tensor_onnx(
+            m, b, alpha, alpha_den, return_den_ratio=True
+        )
         for m in onnx_models
     ]
+    if min_den_ratio is not None:
+        keep = op.greater(
+            _median([w[2] for w in weights]), op.const(np.float32(min_den_ratio))
+        )
+        zero = op.const(np.float32(0.0))
+        weights = [tuple(op.where(keep, t, zero) for t in w[:2]) for w in weights]
     event = argument(Tensor(np.int64, ("N",))) if event_split else None
     models = {}
     for suffix, i in [("", 0), ("_clipped", 1)]:
