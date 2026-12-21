@@ -29,8 +29,6 @@ import re
 import awkward as ak
 import numpy as np
 
-from ml_pytorch.utils.tools import create_DNN_columns_list
-
 logger = logging.getLogger(__name__)
 
 
@@ -98,6 +96,9 @@ class BkgMorphing:
     """ONNX morphing model and the parquet columns it needs."""
 
     def __init__(self, onnx_path, input_variables, pad_value, run2=False, event_column="events_event"):
+        # imported here: tools imports dataset, which imports this module
+        from ml_pytorch.utils.tools import create_DNN_columns_list
+
         self.onnx_path = onnx_path
         self.pad_value = pad_value
         self.event_column = event_column

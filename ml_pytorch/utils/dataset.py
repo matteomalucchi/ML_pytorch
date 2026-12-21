@@ -1,3 +1,5 @@
+import gc
+import importlib
 import sys
 import uproot
 import numpy as np
@@ -30,7 +32,7 @@ def parse_classes(cfg):
 
     Supported formats:
       * New multiclass layout: ``cfg.classes`` is a mapping
-        ``{class_name: {sample, region, dataset, lbl}}``.
+        ``{class_name: {sample, region, dataset, lbl[, weight_column]}}``.
       * Legacy binary layout: ``cfg.signal_*`` / ``cfg.background_*``.
 
     Returns a list of dicts ordered by ``class_idx`` (0..C-1). Each dict has:
@@ -39,8 +41,13 @@ def parse_classes(cfg):
       ``bkg_morphing_regions`` (regions whose events get the on-the-fly
       background morphing weight, see bkg_morphing_onnx in default_configs.yml;
       from the optional ``bkg_morphing`` key of the class, or
-      ``signal_bkg_morphing`` / ``background_bkg_morphing`` in the legacy layout).
+      ``signal_bkg_morphing`` / ``background_bkg_morphing`` in the legacy layout),
+      ``weight_column`` (column with the event weights, default ``weight``)
+      and ``mask_large_weights`` (events with a weight above this value are
+      removed; the class value overrides the global ``mask_large_weights``,
+      None = no masking).
     """
+    global_mask = cfg.get("mask_large_weights", None)
     classes = []
     if "classes" in cfg and cfg.classes is not None:
         items = list(cfg.classes.items())
@@ -58,6 +65,13 @@ def parse_classes(cfg):
                     "class_idx": idx,
                     "bkg_morphing_regions": morphing_regions(
                         c.get("bkg_morphing", None), list(c.region), name
+                    ),
+                    "weight_column": c.get("weight_column", None) or "weight",
+                    # a class can set its own threshold (or null to disable it)
+                    "mask_large_weights": (
+                        c.mask_large_weights
+                        if "mask_large_weights" in c
+                        else global_mask
                     ),
                 }
             )
@@ -77,6 +91,8 @@ def parse_classes(cfg):
                     list(cfg.background_region),
                     "background",
                 ),
+                "weight_column": "weight",
+                "mask_large_weights": global_mask,
             }
         )
         classes.append(
@@ -92,6 +108,8 @@ def parse_classes(cfg):
                     list(cfg.signal_region),
                     "signal",
                 ),
+                "weight_column": "weight",
+                "mask_large_weights": global_mask,
             }
         )
     return classes
@@ -130,6 +148,110 @@ def get_bkg_morphing(cfg, class_defs):
         run2=cfg.run2,
         event_column=cfg.get("bkg_morphing_event_column", "events_event"),
     )
+
+
+def negative_weights_mode(cfg):
+    """How the negative event weights are used in the training (negative_weights
+    option): ``clamp`` (set to 0), ``abs`` (absolute value) or ``keep`` (used
+    with their sign)."""
+    mode = cfg.get("negative_weights", "clamp")
+    if mode not in ["clamp", "abs", "keep"]:
+        raise ValueError(f"negative_weights must be clamp, abs or keep, got {mode}")
+    return mode
+
+
+def treat_negative_weights(weights, mode):
+    """Apply negative_weights_mode to a numpy array or torch tensor."""
+    if mode == "abs":
+        return abs(weights)
+    if mode == "clamp":
+        return weights.clip(min=0)
+    return weights
+
+
+def large_weights_mask(raw_weights, threshold, name):
+    """Boolean mask of the events kept by the mask_large_weights option: the
+    events with a non finite weight or a weight above ``threshold`` (in the
+    units of the weight column, before any normalization) are removed, as in
+    the --mask-large-weights option of plot_morphing_closure.py. All the
+    events are kept if ``threshold`` is None."""
+    raw_weights = np.asarray(raw_weights, dtype=np.float64)
+    if threshold is None:
+        return np.ones(len(raw_weights), dtype=bool)
+    keep = np.isfinite(raw_weights) & (raw_weights <= float(threshold))
+    n_removed = int((~keep).sum())
+    finite = np.isfinite(raw_weights)
+    sumw = raw_weights[finite].sum()
+    sumw_removed = raw_weights[finite & ~keep].sum()
+    logger.info(
+        f"mask_large_weights {threshold}: removed {n_removed} of {len(keep)} "
+        f"events of {name} ({n_removed / max(len(keep), 1):.4%}), "
+        f"{int((~finite).sum())} with a non finite weight, sum of weights removed "
+        f"{sumw_removed:.6g} of {sumw:.6g}"
+        + (f", max weight {raw_weights[finite].max():.6g}" if finite.any() else "")
+    )
+    return keep
+
+
+NEGATIVE_WEIGHTS_DESCRIPTION = {
+    "clamp": "set to 0 (the events with a negative weight are ignored)",
+    "abs": "replaced by their absolute value",
+    "keep": "used with their sign",
+}
+
+
+def log_negative_weights(labels, event_weights, dataset_idx, class_info, mode):
+    """Log how the negative event weights are treated in the training and
+    validation (negative_weights option), with the weights of each class and
+    of each of its datasets before and after the treatment. The event weights
+    are stored with their sign: the treatment is applied to event weight *
+    class weight in every batch of the loss and accuracy."""
+    labels = np.asarray(labels).astype(np.int64).flatten()
+    event_weights = np.asarray(event_weights, dtype=np.float64).flatten()
+    dataset_idx = np.asarray(dataset_idx).astype(np.int64).flatten()
+    logger.info(
+        f"Negative event weights (negative_weights: {mode}): in the training and "
+        f"validation loss and accuracy they are {NEGATIVE_WEIGHTS_DESCRIPTION[mode]}. "
+        "The stored event weights keep their sign (ROC and calibration curves "
+        "and significance use the signed weights)"
+    )
+
+    def stats(w):
+        return (
+            f"sum {w.sum():.6g}, sum |w| {np.abs(w).sum():.6g}, "
+            f"min {w.min():.6g}, max {w.max():.6g}"
+        )
+
+    for c in class_info:
+        mask = labels == c["class_idx"]
+        if not mask.any():
+            continue
+        w = event_weights[mask]
+        w_after = treat_negative_weights(w, mode)
+        neg = w < 0
+        logger.info(
+            f"  class {c['class_idx']} ({c['name']}): {len(w)} events, "
+            f"{int(neg.sum())} with negative weight ({neg.mean():.2%})"
+        )
+        logger.info(f"    before: {stats(w)}")
+        logger.info(f"    after ({mode}): {stats(w_after)}")
+        if neg.any():
+            first = np.nonzero(neg)[0][:5]
+            logger.info(
+                f"    first negative weights before: {np.round(w[first], 6).tolist()}, "
+                f"after: {np.round(w_after[first], 6).tolist()}"
+            )
+        ds = dataset_idx[mask]
+        for d_idx, d_name in enumerate(c.get("datasets", [])):
+            d_mask = ds == d_idx
+            if not d_mask.any():
+                continue
+            wd, wd_after = w[d_mask], w_after[d_mask]
+            logger.info(
+                f"    dataset {d_name}: {int(d_mask.sum())} events, "
+                f"{int((wd < 0).sum())} negative ({(wd < 0).mean():.2%}), "
+                f"sum before {wd.sum():.6g} -> after {wd_after.sum():.6g}"
+            )
 
 
 def oversample_dataset(X_dataset, is_binary):
@@ -220,20 +342,28 @@ def oversample_dataset(X_dataset, is_binary):
     return torch.utils.data.TensorDataset(X_fts_out, X_lbl_out, X_clsw_out, X_k_out)
 
 
-def get_sumw_per_dataset(weights_list, dataset_names):
+def get_sumw_per_dataset(weights_list, dataset_names, negative_weights="keep"):
     """
-    Compute the sum of weights of each dataset. Entries of weights_list
-    belonging to the same dataset (e.g. multiple regions) are summed together.
+    Compute the sum of weights of each dataset, with the negative weights
+    treated as in the loss (negative_weights: clamp, abs or keep, see
+    treat_negative_weights). Entries of weights_list belonging to the same
+    dataset (e.g. multiple regions) are summed together.
     """
     sumw_per_dataset = {}
     for w, name in zip(weights_list, dataset_names):
-        sumw_per_dataset[name] = sumw_per_dataset.get(name, 0.0) + np.sum(w)
+        sumw_per_dataset[name] = sumw_per_dataset.get(name, 0.0) + np.sum(
+            treat_negative_weights(w, negative_weights)
+        )
     return sumw_per_dataset
 
 
-def log_sumw_per_dataset(weights_list, dataset_names, step):
-    """Log the sum of weights of each dataset at a given step."""
-    for name, sumw in get_sumw_per_dataset(weights_list, dataset_names).items():
+def log_sumw_per_dataset(weights_list, dataset_names, step, negative_weights="keep"):
+    """Log the sum of weights of each dataset at a given step (negative weights
+    treated as in the loss)."""
+    sumw_per_dataset = get_sumw_per_dataset(
+        weights_list, dataset_names, negative_weights
+    )
+    for name, sumw in sumw_per_dataset.items():
         logger.info(f"sum of weights of dataset {name} {step}: {sumw}")
 
 
@@ -253,14 +383,19 @@ def clip_negative_weights(weights, name):
     return np.where(negative, 0.0, weights).astype(weights.dtype, copy=False)
 
 
-def normalize_weights_per_dataset(weights_list, dataset_names):
+def normalize_weights_per_dataset(
+    weights_list, dataset_names, negative_weights="keep"
+):
     """
-    Normalize the weights of each dataset so that sum(w) = 1 for each of them.
+    Normalize the weights of each dataset so that their sum, with the negative
+    weights treated as in the loss (negative_weights), is 1 for each of them.
     Entries of weights_list belonging to the same dataset (e.g. multiple regions)
     are normalized together. All the datasets with "DATA" in their name are
     normalized together, so that their total sum of weights is 1.
     """
-    sumw_per_dataset = get_sumw_per_dataset(weights_list, dataset_names)
+    sumw_per_dataset = get_sumw_per_dataset(
+        weights_list, dataset_names, negative_weights
+    )
     data_datasets = {d for d in dataset_names if "DATA" in d}
     sumw_data = sum(sumw_per_dataset[name] for name in data_datasets)
 
@@ -381,6 +516,9 @@ def get_variables(
     morphing_dirs=(),
     npy_dir=None,
     cut_sub_above_lead=False,
+    weight_column="weight",
+    negative_weights="keep",
+    mask_large_weights=None,
 ):
     """Load the input features and weights for a single class.
 
@@ -391,6 +529,15 @@ def get_variables(
 
     ``class_label`` is the integer used as the per-event target (typically the
     internal class index 0..C-1).
+
+    ``weight_column`` is the column with the event weights. Only the files of
+    this class need to have it. The normalization per dataset uses the sum of
+    the weights treated as in the loss (``negative_weights``: clamp, abs or
+    keep); the weights keep their sign.
+
+    If ``mask_large_weights`` is given, the events with a weight (value of
+    ``weight_column``, before any normalization) above it or not finite are
+    removed before the normalizations.
 
     If ``event_column`` is given, the k-fold index ``event % k_folds`` of each
     event is computed from that column, otherwise it is set to -1.
@@ -420,6 +567,10 @@ def get_variables(
         variables_array_list = []
         dataset_names = []
         if data_format == "npy":
+            if weight_column != "weight" or mask_large_weights is not None:
+                raise ValueError(
+                    "weight_column and mask_large_weights are not supported with data_format npy"
+                )
             variables_array_list, dataset_names = get_variables_npy(
                 npy_dir, region_list, dataset_list, input_variables, preprocess_variables_functions, pad_value,
                 event_column, k_folds, event_parity, event_parity_column, clip_negative, cut_sub_above_lead,
@@ -499,6 +650,12 @@ def get_variables(
                     f"Column {event_column} (kfold_event_column) needed for "
                     f"kfold_split event not found in the parquet files of {file_name}"
                 )
+            if weight_column not in dataset.schema.names:
+                raise ValueError(
+                    f"Weight column {weight_column} not found in the parquet files "
+                    f"of {file_name}"
+                )
+            logger.info(f"Event weights read from the column {weight_column}")
             apply_morphing = file_name in morphing_dirs
             if apply_morphing:
                 missing_morph = [
@@ -517,7 +674,7 @@ def get_variables(
                     [x for x in vars if x not in missing_counts]
                     + jagged_variables
                     + list(count_fields.values())
-                    + ["weight"]
+                    + [weight_column]
                     + ([event_column] if event_column is not None else [])
                     + ([event_parity_column] if event_parity is not None else [])
                     + (bkg_morphing.columns if apply_morphing else [])
@@ -577,7 +734,7 @@ def get_variables(
                     logger.info(f"vars_array[k] after {variables_array[k]}")
 
             event_weights = np.asarray(
-                ak.to_numpy(jagged_variables_array["weight"]), dtype=np.float64
+                ak.to_numpy(jagged_variables_array[weight_column]), dtype=np.float64
             )
             if apply_morphing:
                 # evaluated after the event parity selection, on the same events
@@ -623,6 +780,18 @@ def get_variables(
                 ]
             )
 
+            # remove the events with a weight above mask_large_weights (before
+            # the normalizations, which then use only the kept events)
+            if mask_large_weights is not None:
+                variables_array = variables_array[
+                    :,
+                    large_weights_mask(
+                        ak.to_numpy(jagged_variables_array[weight_column]),
+                        mask_large_weights,
+                        file_name,
+                    ),
+                ]
+
             logger.info(f"variables_array complete shape {variables_array.shape}")
             variables_array_list.append(variables_array)
             dataset_names.append(matching_dataset)
@@ -637,9 +806,10 @@ def get_variables(
                 [v[-4] for v in variables_array_list],
                 dataset_names,
                 "before normalization of each dataset to sum 1",
+                negative_weights,
             )
             normalized_weights = normalize_weights_per_dataset(
-                [v[-4] for v in variables_array_list], dataset_names
+                [v[-4] for v in variables_array_list], dataset_names, negative_weights
             )
             for v, w in zip(variables_array_list, normalized_weights):
                 v[-4] = w
@@ -647,6 +817,7 @@ def get_variables(
                 [v[-4] for v in variables_array_list],
                 dataset_names,
                 "after normalization of each dataset to sum 1",
+                negative_weights,
             )
 
         # concatenate along event axis
@@ -668,6 +839,8 @@ def get_variables(
     elif data_format == "coffea":
         vars_array = []
         weights = []
+        # events kept by mask_large_weights in each entry of weights
+        entry_masks = []
         dataset_names = []
         kl_values = []
         dataset_idx_values = []
@@ -740,7 +913,7 @@ def get_variables(
                                         weights.append(
                                             file["columns"][sample][dataset][
                                                 region_file
-                                            ]["weight"].value
+                                            ][weight_column].value
                                             / (
                                                 file["sum_genweights"][dataset]
                                                 if dataset in file["sum_genweights"]
@@ -752,7 +925,7 @@ def get_variables(
                                                 len(
                                                     file["columns"][sample][dataset][
                                                         region_file
-                                                    ]["weight"].value
+                                                    ][weight_column].value
                                                 ),
                                                 kl_val,
                                             )
@@ -760,7 +933,7 @@ def get_variables(
 
                                         if dataset in file["sum_genweights"]:
                                             logger.info(
-                                                f"original weight: {file['columns'][sample][dataset][region_file]['weight'].value[0]}"
+                                                f"original weight: {file['columns'][sample][dataset][region_file][weight_column].value[0]}"
                                             )
                                             logger.info(
                                                 f"sum_genweights: {file['sum_genweights'][dataset]}"
@@ -774,7 +947,7 @@ def get_variables(
                                         weights.append(
                                             file["columns"][sample][dataset][
                                                 region_file
-                                            ]["nominal"]["weight"].value
+                                            ]["nominal"][weight_column].value
                                             / (
                                                 file["sum_genweights"][dataset]
                                                 if dataset in file["sum_genweights"]
@@ -786,7 +959,7 @@ def get_variables(
                                                 len(
                                                     file["columns"][sample][dataset][
                                                         region_file
-                                                    ]["nominal"]["weight"].value
+                                                    ]["nominal"][weight_column].value
                                                 ),
                                                 kl_val,
                                             )
@@ -794,12 +967,25 @@ def get_variables(
 
                                         if dataset in file["sum_genweights"]:
                                             logger.info(
-                                                f"original weight: {file['columns'][sample][dataset][region_file]['nominal']['weight'].value[0]}"
+                                                f"original weight: {file['columns'][sample][dataset][region_file]['nominal'][weight_column].value[0]}"
                                             )
                                             logger.info(
                                                 f"sum_genweights: {file['sum_genweights'][dataset]}"
                                             )
                                     dataset_names.append(dataset)
+                                    # events kept by mask_large_weights (raw weights)
+                                    region_columns = file["columns"][sample][dataset][
+                                        region_file
+                                    ]
+                                    if not novars:
+                                        region_columns = region_columns["nominal"]
+                                    entry_masks.append(
+                                        large_weights_mask(
+                                            region_columns[weight_column].value,
+                                            mask_large_weights,
+                                            f"{dataset} {region_file}",
+                                        )
+                                    )
                                     # index of the dataset in the class dataset list, to
                                     # split the evaluation per dataset
                                     dataset_idx_values.append(
@@ -834,6 +1020,14 @@ def get_variables(
         for key in keys:
             concat[key] = np.concatenate([var[key].value for var in vars_array], axis=0)
         vars_array = concat
+
+        # remove the events with a weight above mask_large_weights before the
+        # normalizations (the inputs and the k-fold index are masked below)
+        event_mask = np.concatenate(entry_masks, axis=0)
+        weights = [w[m] for w, m in zip(weights, entry_masks)]
+        kl_values = [k[m] for k, m in zip(kl_values, entry_masks)]
+        dataset_idx_values = [d[m] for d, m in zip(dataset_idx_values, entry_masks)]
+
         if clip_negative:
             weights = [
                 clip_negative_weights(w, name) for w, name in zip(weights, dataset_names)
@@ -843,12 +1037,16 @@ def get_variables(
                 weights,
                 dataset_names,
                 "before normalization of each dataset to sum 1",
+                negative_weights,
             )
-            weights = normalize_weights_per_dataset(weights, dataset_names)
+            weights = normalize_weights_per_dataset(
+                weights, dataset_names, negative_weights
+            )
             log_sumw_per_dataset(
                 weights,
                 dataset_names,
                 "after normalization of each dataset to sum 1",
+                negative_weights,
             )
 
         # number of events of each entry, to split the weights per dataset when logging
@@ -864,8 +1062,8 @@ def get_variables(
         dataset_idx_values = np.concatenate(dataset_idx_values, axis=0)
 
         fold_id_values = get_fold_id(
-            vars_array, event_column, k_folds, len(weights)
-        )
+            vars_array, event_column, k_folds, len(event_mask)
+        )[event_mask]
 
         for k in input_variables:
             logger.info(k)
@@ -967,7 +1165,7 @@ def get_variables(
 
         variables_array = np.concatenate(
             [variables_dict[input] for input in input_variables], axis=1
-        )
+        )[event_mask]
         variables_array = np.swapaxes(variables_array, 0, 1)
 
         logger.info(f"variables_array {variables_array.shape}")
@@ -1103,21 +1301,20 @@ def _find_class_files(cfg, class_def):
                 raise ValueError("parquet_dir can be used only with a single data_dir")
             for direct in cfg.data_dirs:
                 if parquet_dir is not None:
-                    # e.g. the files merged with merge_parquet.py of AnalysisConfigs
                     parquet_dirs_path = parquet_dir
                     logger.info(
                         f"Reading the parquet files from parquet_dir {parquet_dirs_path} "
-                        f"(instead of the save_chunk directory in {direct}/config.json)"
+                        f"(instead of the dump_columns_as_arrays_per_chunk directory in {direct}/config.json)"
                     )
                 else:
                     with open(f"{direct}/config.json", "r") as f:
                         config = json.load(f)
                     parquet_dirs_path = root_to_local(
-                        config["workflow"]["workflow_options"]["save_chunk"]
+                        config["workflow"]["workflow_options"]["dump_columns_as_arrays_per_chunk"]
                     )
                     logger.info(
                         f"Reading the parquet files from {parquet_dirs_path} "
-                        f"(save_chunk directory in {direct}/config.json)"
+                        f"(dump_columns_as_arrays_per_chunk directory in {direct}/config.json)"
                     )
                 if not os.path.isdir(parquet_dirs_path):
                     raise FileNotFoundError(
@@ -1222,16 +1419,23 @@ def load_data(cfg, seed):
             cfg.preprocess_variables_functions,
             cfg.novars,
             cfg.pad_value,
-            cfg.normalize_weights_per_dataset,
+            # the datasets of a class with its own weight column (e.g. the data
+            # eras with the morphing weights) keep their relative weights
+            cfg.normalize_weights_per_dataset and c["weight_column"] == "weight",
             event_column,
             k_folds,
             cfg.get("event_parity", None),
             cfg.get("event_parity_column", "events_event"),
-            bool(cfg.get("clip_negative_weights", True)),
+            # abs and keep need the signed weights
+            bool(cfg.get("clip_negative_weights", True))
+            and negative_weights_mode(cfg) == "clamp",
             bkg_morphing,
             morphing_dirs,
             cfg.get("npy_dir", None),
             bool(cfg.get("cut_sub_above_lead", False)),
+            c["weight_column"],
+            negative_weights_mode(cfg),
+            c["mask_large_weights"],
         )
         if X_per_class and X_class[0].shape[0] != X_per_class[0][0].shape[0]:
             raise ValueError(
@@ -1321,10 +1525,17 @@ def load_data(cfg, seed):
     # ``(n_sig + n_bkg) / (2 * sumw_class)`` to arbitrary number of classes.
     n_per_class = [X[0].shape[1] for X in X_per_class]
     n_total = sum(n_per_class)
-    sumw_per_class = [float(X[0][-1].sum()) for X in X_per_class]
+    # the sums of the weights treated as in the loss (negative_weights: clamp,
+    # abs or keep), so that the classes are balanced in the loss
+    negative_weights = negative_weights_mode(cfg)
+    sumw_per_class = [
+        float(treat_negative_weights(X[0][-1], negative_weights).sum())
+        for X in X_per_class
+    ]
     for c, n, sumw in zip(class_defs, n_per_class, sumw_per_class):
         logger.info(
-            f"Class {c['name']} (idx={c['class_idx']}): n_events={n}, sum_weights={sumw}"
+            f"Class {c['name']} (idx={c['class_idx']}): n_events={n}, "
+            f"sum_weights ({negative_weights}) = {sumw}"
         )
 
     balance_weights = [n_total / (num_classes * sw) for sw in sumw_per_class]
@@ -1381,6 +1592,7 @@ def load_data(cfg, seed):
 
     if kfold:
         X_k = assign_fold_ids(X_k, cfg)
+        X_k = apply_saved_kfold_split(X_k, X_fts, cfg)
         arrays = {
             "fts": X_fts,
             "lbl": X_lbl,
@@ -1417,6 +1629,14 @@ def load_data(cfg, seed):
     X_clsw = X_clsw[:tot_events]
     X_k = X_k[:tot_events]
 
+    log_negative_weights(
+        X_lbl.numpy(),
+        X_fts[:, -1].numpy(),
+        X_k[:, 1].numpy(),
+        get_class_info(class_defs),
+        negative_weights_mode(cfg),
+    )
+
     X = torch.utils.data.TensorDataset(X_fts, X_lbl, X_clsw, X_k)
 
     logger.info(f"Total size: {len(X)}")
@@ -1443,7 +1663,12 @@ def load_data(cfg, seed):
         ("Validation", val_dataset),
         ("Test", test_dataset),
     ]:
-        log_class_balance(name, *_balance_columns(dataset), class_names)
+        log_class_balance(
+            name,
+            *_balance_columns(dataset),
+            class_names,
+            negative_weights=negative_weights_mode(cfg),
+        )
 
     # remove 1 because of the weights
     input_size = X_fts.size(1) - 1
@@ -1550,11 +1775,38 @@ def check_kfold_cfg(cfg, need_fold=True):
     check_kfold_onnx_cfg(cfg)
 
 
+def model_has_logdiff(ml_model):
+    """True if a class of the model module ml_pytorch.models.<ml_model>
+    defines export_logdiff_model (the per-fold log-weight z_1 - z_0 is then
+    exported as <model>_logdiff.onnx), False if none does, None if the module
+    cannot be imported (e.g. a model loaded from a file)."""
+    try:
+        module = importlib.import_module(f"ml_pytorch.models.{ml_model}")
+    except ImportError:
+        return None
+    return any(
+        isinstance(obj, type) and hasattr(obj, "export_logdiff_model")
+        for obj in vars(module).values()
+    )
+
+
 def check_kfold_onnx_cfg(cfg):
-    if cfg.kfold_onnx not in ["average", "event", "median"]:
+    kfold_onnx_choices = ["average", "event", "median", "logaverage", "logmedian"]
+    if cfg.kfold_onnx not in kfold_onnx_choices:
         raise ValueError(
-            f"kfold_onnx must be average, event or median, got {cfg.kfold_onnx}"
+            f"kfold_onnx must be one of {kfold_onnx_choices}, got {cfg.kfold_onnx}"
         )
+    if cfg.kfold_onnx in ["logaverage", "logmedian"] and model_has_logdiff(
+        cfg.ML_model
+    ) is False:
+        raise ValueError(
+            f"kfold_onnx: {cfg.kfold_onnx} combines the per-fold log-weights of "
+            "the _logdiff.onnx models, exported only by the models that define "
+            f"export_logdiff_model (e.g. DNN_softmax_reweight_model_maskedBN1D_logdiff or DNN_softmax_reweight_model_maskedBN1D_small), not by {cfg.ML_model}"
+        )
+    clamp = cfg.get("weight_log_clamp", None)
+    if clamp is not None and not float(clamp) > 0:
+        raise ValueError(f"weight_log_clamp must be positive or null, got {clamp}")
     if cfg.kfold_onnx == "event" and cfg.kfold_split != "event":
         raise ValueError(
             "kfold_onnx: event (the model chosen by event number) needs "
@@ -1674,16 +1926,27 @@ def kfold_indices(fold_id, labels, cfg, seed, is_binary):
     return train_idx, val_idx, test_idx
 
 
-def log_class_balance(name, labels, event_weights, class_weights, class_names, event_ids=None):
+def log_class_balance(
+    name,
+    labels,
+    event_weights,
+    class_weights,
+    class_names,
+    event_ids=None,
+    negative_weights="clamp",
+):
     """Log, for each class of a dataset, the number of events (and of distinct
     events, if their ids are given, e.g. with oversampling), the sum of the
     event weights, the class weight and the sum of the weights used in the
-    loss (event weight * class weight, negative weights clamped to 0 as in the
-    training loop), so that the balance of the classes can be checked."""
+    loss (event weight * class weight, with the negative weights treated as in
+    the training loop, see negative_weights_mode), so that the balance of the
+    classes can be checked."""
     labels = np.asarray(labels).astype(np.int64).flatten()
     event_weights = np.asarray(event_weights, dtype=np.float64).flatten()
     class_weights = np.asarray(class_weights, dtype=np.float64).flatten()
-    loss_weights = np.clip(event_weights * class_weights, 0, None)
+    loss_weights = treat_negative_weights(
+        event_weights * class_weights, negative_weights
+    )
     tot_events = len(labels)
     tot_loss_weights = loss_weights.sum()
     logger.info(f"{name} dataset: {tot_events} events, class balance:")
@@ -1714,7 +1977,7 @@ def log_class_balance(name, labels, event_weights, class_weights, class_names, e
             f"  {name} class {c} ({class_name}): events {n} "
             f"({n / max(tot_events, 1):.2%}){unique}, "
             f"sum event weights {w.sum():.6g} (mean {w.mean() if n else 0:.4g}, "
-            f"negative {int((w < 0).sum())}), "
+            f"negative {int((w < 0).sum())}, {negative_weights} in the loss), "
             f"class weight {', '.join(f'{x:.6g}' for x in cw)}, "
             f"sum loss weights {lw.sum():.6g} "
             f"({lw.sum() / tot_loss_weights if tot_loss_weights else 0:.2%}), "
@@ -1751,6 +2014,13 @@ def make_kfold_loaders(cfg, arrays, meta, seed):
     )
     class_names = [c["name"] for c in meta["class_info"]]
     event_weights = np.asarray(arrays["fts"][:, -1])
+    log_negative_weights(
+        labels,
+        event_weights,
+        np.asarray(arrays["k"][:, 1]),
+        meta["class_info"],
+        negative_weights_mode(cfg),
+    )
     clsw = np.asarray(arrays["clsw"][:, 0])
     clsw_bal = np.asarray(arrays["clsw_bal"][:, 0])
     for name, idx, cw in [
@@ -1765,6 +2035,7 @@ def make_kfold_loaders(cfg, arrays, meta, seed):
             cw[idx],
             class_names,
             event_ids=idx,
+            negative_weights=negative_weights_mode(cfg),
         )
     log_overlap(train_idx, val_idx, test_idx)
     batch_size = cfg.batch_size
@@ -1834,6 +2105,7 @@ KFOLD_CACHE_KEYS = [
     "val_fraction",
     "test_fraction",
     "normalize_weights_per_dataset",
+    "mask_large_weights",
     "oversample_split",
     "split_oversample",
     "undersample",
@@ -1874,6 +2146,8 @@ def kfold_cache_hash(cfg):
     # a new morphing model written to the same path changes the weights
     if values.get("bkg_morphing_onnx"):
         values["bkg_morphing_onnx_sha256"] = file_sha256(values["bkg_morphing_onnx"])
+    # changes the class weights (and the normalization per dataset)
+    values["negative_weights"] = negative_weights_mode(cfg)
     return hashlib.sha256(
         json.dumps(values, sort_keys=True, default=str).encode()
     ).hexdigest()
@@ -1905,15 +2179,97 @@ def save_kfold_cache(cache_dir, arrays, meta, cfg):
         json.dump(meta, f, indent=2)
     logger.info(f"Saved the k-fold cache of {meta['n_events']} events in {cache_dir}")
 
-    # record of the split ([kl, dataset_idx, fold] of every event and the
-    # metadata), kept for reproducibility when the cache itself is in tmp
+    # record of the split ([kl, dataset_idx, fold] of every event, the
+    # metadata and a fingerprint of the events), kept for reproducibility when
+    # the cache itself is in tmp, and to rebuild exactly the same split when a
+    # k-fold training is resumed (kfold_reuse_split); not rewritten then
     split_dir = cfg.get("kfold_split_dir", None)
-    if split_dir:
+    if split_dir and not (
+        cfg.get("kfold_reuse_split", False) and kfold_split_record_exists(split_dir)
+    ):
         os.makedirs(split_dir, exist_ok=True)
         np.save(os.path.join(split_dir, "k.npy"), np.asarray(arrays["k"]))
+        record = dict(meta, fts_sha256=kfold_events_fingerprint(arrays["fts"]))
         with open(os.path.join(split_dir, KFOLD_CACHE_META), "w") as f:
-            json.dump(meta, f, indent=2)
+            json.dump(record, f, indent=2)
         logger.info(f"Saved the record of the k-fold split in {split_dir}")
+
+
+def kfold_split_record_exists(split_dir):
+    return all(
+        os.path.exists(os.path.join(split_dir, f)) for f in ["k.npy", KFOLD_CACHE_META]
+    )
+
+
+def kfold_events_fingerprint(fts):
+    """sha256 of the features (and event weights) of all the events, in the
+    shuffled order of the k-fold cache."""
+    fts = fts.numpy() if isinstance(fts, torch.Tensor) else np.asarray(fts)
+    return hashlib.sha256(np.ascontiguousarray(fts).data).hexdigest()
+
+
+def apply_saved_kfold_split(X_k, X_fts, cfg):
+    """With kfold_reuse_split (resumed k-fold training), take the fold of every
+    event from the record of the split saved in kfold_split_dir by the first
+    preparation, after checking that the events loaded now are the same, in
+    the same order: same config hash, same number of events, same [kl,
+    dataset_idx] of every event and, if recorded, same fingerprint of the
+    features. Otherwise the folds already trained and the resumed ones would
+    not be the folds of the same split, so a mismatch is an error. Without
+    kfold_reuse_split, or if there is no record, X_k is returned unchanged."""
+    split_dir = cfg.get("kfold_split_dir", None)
+    if not cfg.get("kfold_reuse_split", False):
+        return X_k
+    if not (split_dir and kfold_split_record_exists(split_dir)):
+        logger.warning(
+            f"kfold_reuse_split: no record of the k-fold split in {split_dir}: "
+            "using the split computed now from the config and the seed"
+        )
+        return X_k
+    with open(os.path.join(split_dir, KFOLD_CACHE_META)) as f:
+        record = json.load(f)
+    saved_k = np.load(os.path.join(split_dir, "k.npy"))
+    k_now = torch.as_tensor(X_k).numpy()
+    fix = (
+        f"Use the same config and input files as the first training, or start a "
+        f"new k-fold training (in a new output directory, or without "
+        f"kfold_reuse_split / --load-last to replace the split record {split_dir})"
+    )
+    if record.get("hash") != kfold_cache_hash(cfg):
+        raise ValueError(
+            f"kfold_reuse_split: the saved k-fold split {split_dir} was made with a "
+            "different config (data, fractions, oversampling, seed, k_folds or "
+            f"kfold_split). {fix}"
+        )
+    if saved_k.shape != k_now.shape:
+        raise ValueError(
+            f"kfold_reuse_split: {k_now.shape[0]} events loaded now, but the saved "
+            f"k-fold split {split_dir} has {saved_k.shape[0]}. {fix}"
+        )
+    if not np.array_equal(saved_k[:, :2], k_now[:, :2], equal_nan=True):
+        raise ValueError(
+            "kfold_reuse_split: the events loaded now are not the events of the "
+            f"saved k-fold split {split_dir} (or not in the same order). {fix}"
+        )
+    if "fts_sha256" in record and record["fts_sha256"] != kfold_events_fingerprint(
+        X_fts
+    ):
+        raise ValueError(
+            "kfold_reuse_split: the input variables of the events loaded now differ "
+            f"from those of the saved k-fold split {split_dir}. {fix}"
+        )
+    if not np.array_equal(saved_k[:, 2], k_now[:, 2]):
+        logger.warning(
+            "kfold_reuse_split: the folds computed now differ from the saved ones: "
+            "using the saved folds"
+        )
+    logger.info(
+        f"kfold_reuse_split: using the saved k-fold split {split_dir} "
+        f"({saved_k.shape[0]} events, checked against the events loaded now)"
+    )
+    X_k = torch.as_tensor(X_k).clone()
+    X_k[:, 2] = torch.as_tensor(saved_k[:, 2], dtype=X_k.dtype)
+    return X_k
 
 
 def kfold_test_info(test_idx, n_events):
@@ -2148,41 +2504,56 @@ def _loader_shuffle(loader):
     return getattr(loader, "shuffle", False)
 
 
-def loaders_to_device(loaders, device, max_memory_fraction=0.5):
-    """Replace the DataLoaders with DeviceBatchLoaders holding the data on
-    `device`.
+def gpu_data_fits(
+    data_bytes, total_bytes, free_bytes, trainings_per_gpu, margin_gb=0.5, margin_frac=0.0
+):
+    """Whether the datasets can be kept on the GPU.
 
-    The loaders are left unchanged if the device is not a GPU. If the datasets
-    would take more than `max_memory_fraction` of the free GPU memory, they are
-    kept in RAM and the batches are sliced there and copied to the GPU one by
-    one. `None` loaders are kept as they are.
+    The datasets fit if
+
+        data_bytes + margin <= min(total_bytes / trainings_per_gpu, free_bytes)
+
+    with margin = margin_gb * 1e9 + margin_frac * data_bytes. The share of the
+    total memory per training is deterministic, so trainings started at the
+    same time on the same GPU do not all see the same free memory and overfill
+    it; the free memory only guards against other processes on the GPU. The
+    margin covers what the training needs apart from the datasets (CUDA
+    context, model and optimizer, activations, shuffle permutation, allocator
+    fragmentation).
+
+    Returns (fits, need_bytes, budget_bytes).
     """
-    if device.type != "cuda":
-        return loaders
+    if trainings_per_gpu < 1:
+        raise ValueError(f"trainings_per_gpu must be >= 1, got {trainings_per_gpu}")
+    if margin_gb < 0 or margin_frac < 0:
+        raise ValueError(
+            f"the data_on_gpu margins must be >= 0, got margin_gb={margin_gb}, "
+            f"margin_frac={margin_frac}"
+        )
+    need = data_bytes * (1.0 + margin_frac) + margin_gb * 1e9
+    budget = min(total_bytes / trainings_per_gpu, free_bytes)
+    return need <= budget, need, budget
 
-    def num_bytes(loader):
-        if isinstance(loader, IndexedBatchLoader):
-            return loader.num_bytes()
-        return sum(
-            t.element_size() * t.nelement() for t in _dataset_tensors(loader.dataset)
-        )
 
-    datasets_bytes = sum(num_bytes(loader) for loader in loaders if loader is not None)
-    free_bytes, _ = torch.cuda.mem_get_info(device)
-    if datasets_bytes > max_memory_fraction * free_bytes:
-        logger.warning(
-            f"Datasets ({datasets_bytes / 1e9:.2f} GB) do not fit in the free GPU "
-            f"memory ({free_bytes / 1e9:.2f} GB): keeping them in RAM and copying "
-            "the batches to the GPU one by one"
+def _is_cuda_oom(err):
+    """Whether the exception is a CUDA out-of-memory error (also with the
+    torch versions without torch.OutOfMemoryError)."""
+    oom_types = tuple(
+        t
+        for t in (
+            getattr(torch, "OutOfMemoryError", None),
+            getattr(torch.cuda, "OutOfMemoryError", None),
         )
-        device = torch.device("cpu")
-        if any(isinstance(loader, IndexedBatchLoader) for loader in loaders):
-            # the k-fold loaders already take the batches by index
-            return loaders
-    else:
-        logger.info(
-            f"Moving the datasets to {device} ({datasets_bytes / 1e9:.2f} GB)"
-        )
+        if t is not None
+    )
+    if oom_types and isinstance(err, oom_types):
+        return True
+    return isinstance(err, RuntimeError) and "out of memory" in str(err)
+
+
+def _make_device_loaders(loaders, device):
+    """DeviceBatchLoaders with the data of `loaders` on `device` (`None`
+    loaders are kept as they are)."""
     out = []
     for loader in loaders:
         if loader is None:
@@ -2201,3 +2572,81 @@ def loaders_to_device(loaders, device, max_memory_fraction=0.5):
                 setattr(new, attr, getattr(loader, attr))
         out.append(new)
     return out
+
+
+def _loaders_in_ram(loaders):
+    """The loaders with the data kept in RAM, the batches sliced there and
+    copied to the GPU in the training loop."""
+    if any(isinstance(loader, IndexedBatchLoader) for loader in loaders):
+        # the k-fold loaders already take the batches by index
+        return loaders
+    return _make_device_loaders(loaders, torch.device("cpu"))
+
+
+def loaders_to_device(
+    loaders, device, trainings_per_gpu=1, margin_gb=0.5, margin_frac=0.0
+):
+    """Replace the DataLoaders with DeviceBatchLoaders holding the data on
+    `device`.
+
+    The loaders are left unchanged if the device is not a GPU. The datasets are
+    copied to the GPU only if they fit in the budget of this training (see
+    `gpu_data_fits`): the total GPU memory divided by `trainings_per_gpu` (the
+    trainings sharing the GPU at the same time), and at most the free GPU
+    memory, including a margin of `margin_gb` GB plus `margin_frac` times the
+    datasets size. Otherwise, or if the copy runs out of GPU memory, they are
+    kept in RAM and the batches are sliced there and copied to the GPU one by
+    one. `None` loaders are kept as they are.
+    """
+    if device.type != "cuda":
+        return loaders
+
+    def num_bytes(loader):
+        if isinstance(loader, IndexedBatchLoader):
+            return loader.num_bytes()
+        return sum(
+            t.element_size() * t.nelement() for t in _dataset_tensors(loader.dataset)
+        )
+
+    datasets_bytes = sum(num_bytes(loader) for loader in loaders if loader is not None)
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    total_bytes = torch.cuda.get_device_properties(device).total_memory
+    fits, need_bytes, _ = gpu_data_fits(
+        datasets_bytes,
+        total_bytes,
+        free_bytes,
+        trainings_per_gpu,
+        margin_gb=margin_gb,
+        margin_frac=margin_frac,
+    )
+    budget_msg = (
+        f"datasets {datasets_bytes / 1e9:.2f} GB + margin "
+        f"{(need_bytes - datasets_bytes) / 1e9:.2f} GB = {need_bytes / 1e9:.2f} GB, "
+        f"share per training {total_bytes / trainings_per_gpu / 1e9:.2f} GB "
+        f"(total {total_bytes / 1e9:.2f} GB / {trainings_per_gpu} training(s) per "
+        f"GPU), free {free_bytes / 1e9:.2f} GB"
+    )
+    if not fits:
+        logger.warning(
+            f"data_on_gpu: {budget_msg}: the datasets do not fit, keeping them in "
+            "RAM and copying the batches to the GPU one by one"
+        )
+        return _loaders_in_ram(loaders)
+
+    logger.info(f"data_on_gpu: {budget_msg}: the datasets fit")
+    logger.info(f"Moving the datasets to {device} ({datasets_bytes / 1e9:.2f} GB)")
+    try:
+        return _make_device_loaders(loaders, device)
+    except Exception as err:  # noqa: BLE001 (re-raised if not an OOM)
+        if not _is_cuda_oom(err):
+            raise
+        oom_msg = str(err).splitlines()[0] if str(err) else type(err).__name__
+    # out of the except block, so that the traceback (which references the
+    # partially created GPU tensors) is released before freeing the memory
+    gc.collect()
+    torch.cuda.empty_cache()
+    logger.warning(
+        f"data_on_gpu: out of GPU memory while copying the datasets ({oom_msg}): "
+        "keeping them in RAM and copying the batches to the GPU one by one"
+    )
+    return _loaders_in_ram(loaders)
