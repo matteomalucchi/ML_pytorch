@@ -79,6 +79,41 @@ data_format: coffea
 #            skipped)
 novars: False
 
+# ---------------------------------------------------------------------------
+# On-the-fly background morphing (parquet only)
+# ---------------------------------------------------------------------------
+# Evaluate the background morphing ONNX model when loading the files and
+# multiply its output into the event weight, as PocketCoffea does for the DATA
+# in the *_postW categories (see configs/HH4b_common/workflow_common.py of
+# AnalysisConfigs). A *_postW category is the same as the one without _postW
+# plus this weight, so the PocketCoffea run does not need the morphing model:
+# use the region without _postW (e.g. boosted_control_region_B) and enable the
+# morphing for it with the bkg_morphing key of its class:
+#   classes:
+#     QCD: {sample: [...], region: [boosted_control_region_B], dataset: [...],
+#           lbl: 0, bkg_morphing: True}
+# bkg_morphing is True (all the regions of the class), a list of regions of the
+# class, or False/absent. With the legacy signal_*/background_* layout use
+# background_bkg_morphing / signal_bkg_morphing instead.
+# Path of the ONNX morphing model (one weight per event, e.g. the
+# kfold_morphing_*.onnx of the morphing training: the same file as
+# bkg_morphing_dnn, or bkg_morphing_dnn_template for the template weight, in
+# the PocketCoffea config).
+bkg_morphing_onnx: null
+# Input variables of the morphing model: the name of a module in
+# ml_pytorch/defaults/ (its dnn_input_variables, e.g.
+# bkg_morphing_dnn_boosted_bdt_inputs_50GeV_wps_nomet_cdf_merged3_leadge) or a
+# {name: [collection, feature(, log)]} mapping, in the order of the model
+# inputs (= bkg_morphing_dnn_input_variables of the PocketCoffea config). The
+# parquet files must contain these columns. Missing values are set to
+# pad_value, as in PocketCoffea.
+bkg_morphing_input_variables: null
+# Column with the event number, passed to the models with an "event" input
+# (k-fold models with kfold_onnx: event).
+bkg_morphing_event_column: events_event
+background_bkg_morphing: False
+signal_bkg_morphing: False
+
 # Use only half of the events (parquet only): "even" or "odd" keeps the events
 # with that parity of the event_parity_column column, before the train /
 # validation / test split and the weight normalisation. null uses all events.

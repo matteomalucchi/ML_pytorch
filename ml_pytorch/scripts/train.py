@@ -468,6 +468,12 @@ def main():
             for k in ["pad_value", "pad_fill_value", "pad_indicators"]
             if k in get_model_sig.parameters
         }
+        if cfg.get("categorical_inputs") and "categorical_inputs" in get_model_sig.parameters:
+            # {column name: [min, max]} -> [(input position, min, max), ...]
+            pad_kwargs["categorical_inputs"] = [
+                (list(input_variables).index(name), *rng)
+                for name, rng in cfg.categorical_inputs.items()
+            ]
         model, loss_fn, optimizer, scheduler = ML_model.get_model(
             input_size,
             num_classes,

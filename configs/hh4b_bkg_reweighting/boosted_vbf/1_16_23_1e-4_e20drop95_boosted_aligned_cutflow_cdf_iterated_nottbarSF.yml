@@ -1,0 +1,62 @@
+input_variables: bkg_morphing_dnn_boosted_bdt_inputs_50GeV_wps_nomet_h1txbb_nomorph
+
+classes:
+  data_A:
+    sample: [DATA_JetMET0_HH4bBoosted, DATA_JetMET1_HH4bBoosted]
+    region: [boosted_signal_sideband_region_C]
+    dataset: [DATA_JetMET0_HH4bBoosted_2024_EraC, DATA_JetMET0_HH4bBoosted_2024_EraD, DATA_JetMET0_HH4bBoosted_2024_EraE, DATA_JetMET0_HH4bBoosted_2024_EraF, DATA_JetMET0_HH4bBoosted_2024_EraG, DATA_JetMET0_HH4bBoosted_2024_EraH, DATA_JetMET0_HH4bBoosted_2024_EraI, DATA_JetMET1_HH4bBoosted_2024_EraC, DATA_JetMET1_HH4bBoosted_2024_EraD, DATA_JetMET1_HH4bBoosted_2024_EraE, DATA_JetMET1_HH4bBoosted_2024_EraF, DATA_JetMET1_HH4bBoosted_2024_EraG, DATA_JetMET1_HH4bBoosted_2024_EraH, DATA_JetMET1_HH4bBoosted_2024_EraI,]
+    lbl: 0
+  data_B:
+    sample: [DATA_JetMET0_HH4bBoosted, DATA_JetMET1_HH4bBoosted]
+    region: [boosted_control_sideband_region_A]
+    dataset: [DATA_JetMET0_HH4bBoosted_2024_EraC, DATA_JetMET0_HH4bBoosted_2024_EraD, DATA_JetMET0_HH4bBoosted_2024_EraE, DATA_JetMET0_HH4bBoosted_2024_EraF, DATA_JetMET0_HH4bBoosted_2024_EraG, DATA_JetMET0_HH4bBoosted_2024_EraH, DATA_JetMET0_HH4bBoosted_2024_EraI, DATA_JetMET1_HH4bBoosted_2024_EraC, DATA_JetMET1_HH4bBoosted_2024_EraD, DATA_JetMET1_HH4bBoosted_2024_EraE, DATA_JetMET1_HH4bBoosted_2024_EraF, DATA_JetMET1_HH4bBoosted_2024_EraG, DATA_JetMET1_HH4bBoosted_2024_EraH, DATA_JetMET1_HH4bBoosted_2024_EraI,]
+    lbl: 1
+  ttbar_A:
+    sample: [TTto2L2Nu, TTtoLNu2Q, TTto4Q]
+    region: [boosted_signal_sideband_region_C]
+    dataset: [TTto2L2Nu_2024, TTtoLNu2Q_2024, TTto4Q_2024]
+    lbl: 2
+  ttbar_B:
+    sample: [TTto2L2Nu, TTtoLNu2Q, TTto4Q]
+    region: [boosted_control_sideband_region_A]
+    dataset: [TTto2L2Nu_2024, TTtoLNu2Q_2024, TTto4Q_2024]
+    lbl: 3
+
+
+run2: False
+oversample_split: True
+
+ML_model: DNN_multiclass_model_larger
+
+data_format: npy
+# .npy matrices of AnalysisConfigs scripts/iterate_cdf_wps_lead_ge_sub.py (iterated CDF working points of the subleading
+# TXbb, no TXbb SF on ttbar), recreated with /work/tharte/datasets/samples_vbf_boosted/other_group/1_16_23_aligned_cutflow_cdf_sig_bkg_ttbarsub_reweight_nottbarSF_alphaden_minden01_nosubaboveleadcut/recreate_npy_iterated_cdf.sh
+npy_dir: /work/tharte/datasets/samples_vbf_boosted/other_group/1_16_23_aligned_cutflow_cdf_sig_bkg_ttbarsub_reweight_nottbarSF_alphaden_minden01_nosubaboveleadcut/npy_cache_iterated_cdf
+# remove the events with leading WP index < rescaled subleading index (A; no effect in C)
+cut_sub_above_lead: True
+
+batch_size: 256
+epochs: 100
+
+learning_rate: 1e-4
+learning_rate_schedule: e20_drop95
+
+early_stopping: True
+patience: 10
+min_delta: 1e-5
+
+eval_param: "loss"
+
+train_fraction: 0.75
+val_fraction: 0.20
+test_fraction: 0.05
+
+
+# ONNX combination of the trainings (ml_onnx, called by jobs/run_training.sh)
+# ttbar ratio N_ttbar / N_data in the numerator region C (ml_alpha on data_dirs);
+# ml_onnx checks that it is exactly the value of the training data
+morphing_alpha: 0.1088
+# no ttbar subtraction in the denominator
+morphing_alpha_den: 0.0
+# mean or median of the per-training morphing weights
+merge: median

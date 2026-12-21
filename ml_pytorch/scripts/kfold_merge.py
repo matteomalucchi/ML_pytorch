@@ -42,6 +42,7 @@ from ml_pytorch.utils.onnx_tools import (
     build_kfold_models,
     build_multiclass_morphing_models,
     combine_numpy,
+    multiclass_den_ratio_numpy,
     multiclass_weight_numpy,
     ratio_of_outputs_numpy,
     save_onnx_model,
@@ -358,16 +359,25 @@ def ratio_of_outputs(out):
     return ratio_of_outputs_numpy(out).flatten()
 
 
-def morphing_weights(fold_out, event, k_folds, alpha, alpha_den, merge="mean"):
+def morphing_weights(
+    fold_out, event, k_folds, alpha, alpha_den, min_den_ratio=None, merge="mean"
+):
     """Morphing weights of the 4-node fold outputs computed with numpy, as
     build_multiclass_morphing_models does in ONNX: the default weight (the
     numerator keeps its sign) and, with the suffix _clipped, the clipped
     weight (the numerator is clipped to be >= 0). The weight of every fold
-    first, then their mean or median."""
+    first, then their mean or median. With ``min_den_ratio`` the weights are 0
+    where the median over the folds of the den_ratio is <= the cut."""
     weights = {}
+    keep = 1.0
+    if min_den_ratio is not None:
+        den_ratios = [multiclass_den_ratio_numpy(o, alpha_den) for o in fold_out]
+        keep = np.median(den_ratios, axis=0) > min_den_ratio
+        logger.info(f"min_den_ratio: {np.sum(~keep)}/{len(keep)} random events have weight 0")
     for suffix, clip in [("", False), ("_clipped", True)]:
         fold_w = [
-            multiclass_weight_numpy(o, alpha, alpha_den, clip=clip) for o in fold_out
+            keep * multiclass_weight_numpy(o, alpha, alpha_den, clip=clip)
+            for o in fold_out
         ]
         weights |= {
             f"average_morphing{suffix}": combine_numpy(fold_w, merge),
@@ -440,6 +450,7 @@ def merge_onnx(
     alpha=None,
     alpha_den=0.0,
     merge="mean",
+    min_den_ratio=None,
 ):
     """Copy the best model of each fold and build the combined models.
     Returns their files and the key of the one chosen with kfold_onnx (the
@@ -449,7 +460,10 @@ def merge_onnx(
     folds are combined in the average models; with kfold_onnx median it is
     the median over the folds of the weight. The models of the clipped weight
     (key suffix _clipped) are built too, but the returned key is the one of
-    the default weight (not clipped)."""
+    the default weight (not clipped). ``min_den_ratio``: cut on the denominator
+    of the morphing weight (see build_multiclass_morphing_models)."""
+    if min_den_ratio is not None and (alpha is None or not alpha_den):
+        raise ValueError("min_den_ratio needs alpha and alpha_den != 0")
     folds_dir = f"{out_dir}/folds"
     os.makedirs(folds_dir, exist_ok=True)
     fold_files = []
@@ -485,7 +499,7 @@ def merge_onnx(
         onnx_models, n_features, ratio=ratio, event_split=event_split, merge=merge
     )
     if morphing:
-        logger.info(f"Multiclass morphing with alpha {alpha}, alpha_den {alpha_den}")
+        logger.info(f"Multiclass morphing with alpha {alpha}, alpha_den {alpha_den}, min_den_ratio {min_den_ratio}")
         combined.update(
             build_multiclass_morphing_models(
                 onnx_models,
@@ -494,6 +508,7 @@ def merge_onnx(
                 alpha_den,
                 event_split=event_split,
                 merge=merge,
+                min_den_ratio=min_den_ratio,
             )
         )
     kfold_files = {}
@@ -505,7 +520,7 @@ def merge_onnx(
         kfold_files,
         n_features,
         len(fold_dirs),
-        morphing=(alpha, alpha_den) if morphing else None,
+        morphing=(alpha, alpha_den, min_den_ratio) if morphing else None,
         merge=merge,
     )
 
@@ -516,10 +531,14 @@ def merge_onnx(
     return kfold_files, final_key
 
 
-def merge_kfold(main_dir, cfg, ratio=None, plots=True, save_numpy=False, onnx_only=False):
+def merge_kfold(main_dir, cfg, ratio=None, plots=True, save_numpy=False, onnx_only=False, onnx_dir="kfold_onnx"):
     """With ``onnx_only`` only the combined ONNX models are built: the fold
     metrics, the out-of-fold scores and the plots are skipped, and only the
-    final model of the existing kfold_summary.yml is updated."""
+    final model of the existing kfold_summary.yml is updated.
+
+    ``onnx_dir``: sub-directory of ``main_dir`` for the combined ONNX models. With another directory than the
+    default ``kfold_onnx`` (e.g. a merge with another ``alpha_den``) the models of the default merge are not
+    overwritten, and the summary is written to ``kfold/kfold_summary_<onnx_dir>.yml``."""
     k_folds = cfg.k_folds
     if not k_folds or k_folds < 2:
         raise ValueError(f"k_folds must be >= 2 to merge the folds, got {k_folds}")
@@ -550,7 +569,11 @@ def merge_kfold(main_dir, cfg, ratio=None, plots=True, save_numpy=False, onnx_on
     os.makedirs(kfold_dir, exist_ok=True)
 
     check_fold_configs(fold_dirs)
-    summary_file = f"{kfold_dir}/kfold_summary.yml"
+    onnx_dir = onnx_dir.strip("/")
+    if not onnx_dir or "/" in onnx_dir:
+        raise ValueError(f"onnx_dir must be a plain sub-directory name of {main_dir}, got {onnx_dir!r}")
+    summary_file = (f"{kfold_dir}/kfold_summary.yml" if onnx_dir == "kfold_onnx"
+                    else f"{kfold_dir}/kfold_summary_{onnx_dir}.yml")
     if onnx_only:
         # keep the metrics of a previous full merge
         summary = (
@@ -589,13 +612,14 @@ def merge_kfold(main_dir, cfg, ratio=None, plots=True, save_numpy=False, onnx_on
         alpha = cfg.get("morphing_alpha", None)
         kfold_files, final_key = merge_onnx(
             fold_dirs,
-            f"{main_dir}/kfold_onnx",
+            f"{main_dir}/{onnx_dir}",
             ratio,
             event_split,
             cfg.kfold_onnx,
             alpha=alpha,
             alpha_den=cfg.get("morphing_alpha_den", 0.0) or 0.0,
             merge=merge,
+            min_den_ratio=cfg.get("morphing_min_den_ratio", None),
         )
         for key, f in kfold_files.items():
             logger.info(f"K-fold ONNX model ({key}): {f}")
@@ -603,6 +627,7 @@ def merge_kfold(main_dir, cfg, ratio=None, plots=True, save_numpy=False, onnx_on
         if alpha is not None:
             summary["morphing_alpha"] = float(alpha)
             summary["morphing_alpha_den"] = float(cfg.get("morphing_alpha_den", 0.0) or 0.0)
+            summary["morphing_min_den_ratio"] = cfg.get("morphing_min_den_ratio", None)
         summary["final_onnx"] = {
             "file": kfold_files[final_key],
             "kfold_onnx": cfg.kfold_onnx,
@@ -679,6 +704,20 @@ def main():
         help="Multiclass morphing: alpha of the denominator region (default 0.0: no ttbar subtraction in the denominator)",
     )
     parser.add_argument(
+        "-mdr",
+        "--min-den-ratio",
+        default=None,
+        type=float,
+        help="Multiclass morphing with --alpha-den: set the weight to 0 for the events with median over the folds of (r1 - alpha_den r3) / r1 <= this value, where the denominator goes to 0 and the weight diverges (config: morphing_min_den_ratio; default: no cut)",
+    )
+    parser.add_argument(
+        "--onnx-dir",
+        default="kfold_onnx",
+        help="Sub-directory of the input for the combined ONNX models (default kfold_onnx). Use another one, e.g. "
+             "kfold_onnx_alphaden, to keep the models of a previous merge (e.g. with another --alpha-den); the summary "
+             "is then kfold/kfold_summary_<onnx-dir>.yml",
+    )
+    parser.add_argument(
         "--merge",
         default=None,
         choices=list(MERGE_METHODS),
@@ -740,6 +779,8 @@ def main():
         cfg.morphing_alpha = args.alpha
     if args.alpha_den is not None:
         cfg.morphing_alpha_den = args.alpha_den
+    if args.min_den_ratio is not None:
+        cfg.morphing_min_den_ratio = args.min_den_ratio
     if args.merge is not None:
         cfg.merge = args.merge
     if args.onnx_only:
@@ -751,6 +792,7 @@ def main():
         plots=not args.no_plots,
         save_numpy=args.save_numpy,
         onnx_only=args.onnx_only,
+        onnx_dir=args.onnx_dir,
     )
 
 
