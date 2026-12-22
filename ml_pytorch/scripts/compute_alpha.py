@@ -17,6 +17,8 @@ numerator is boosted_control_region_B.
 Usage:
     python compute_alpha.py <coffea_output_dir>
     ml_alpha -c <training config> [--json alpha.json] [--print]
+With a config with data_format npy, alpha is computed from the .npy matrices of npy_dir instead, with the cut
+cut_sub_above_lead of the config, i.e. on the events of the training (ml_pytorch/utils/npy_matrices.py).
 With -c, the coffea output directory is the first data_dirs of the config,
 the numerator region is the region of the class with lbl 0 (data,
 numerator) and the denominator region that of the class with lbl 1 (data,
@@ -108,6 +110,68 @@ def morphing_regions(cfg):
     return list(by_lbl[0]["region"])[0], list(by_lbl[1]["region"])[0]
 
 
+def check_alpha(cfg, alpha, alpha_den, log=print):
+    """Failsafe for the ttbar ratios used in the morphing weight: recompute
+    them from the PocketCoffea outputs of the training (first data_dirs of the
+    config, regions of the classes with lbl 0 and 1) and raise a ValueError if
+    ``alpha`` (numerator) or a non-zero ``alpha_den`` (denominator; 0.0 means
+    no subtraction and is not checked) is neither exactly the computed value
+    nor exactly the value rounded to the 4 decimals of the ml_alpha table
+    (e.g. 0.1061 for 0.10612614...); any other value is rejected.
+    Only without data_dirs in the config the check is
+    skipped (returns False); a data directory that does not exist, has no
+    DATA/TT coffea outputs or lacks one of the regions raises an error.
+    Returns True if the check passed."""
+    num_region, den_region = morphing_regions(cfg)
+    if cfg.get("data_format", None) == "npy":
+        from ml_pytorch.utils.npy_matrices import compute_alpha_npy
+
+        in_dir = cfg.npy_dir
+        alphas = compute_alpha_npy(cfg, [num_region, den_region])
+    else:
+        data_dirs = list(cfg.get("data_dirs", None) or [])
+        if not data_dirs:
+            log("WARNING: no data_dirs in the config: ttbar ratio not checked")
+            return False
+        in_dir = data_dirs[0]
+        if not os.path.isdir(in_dir):
+            raise FileNotFoundError(f"data_dirs {in_dir} of the config does not exist")
+        try:
+            alphas = compute_alpha(in_dir, [num_region, den_region])
+        except SystemExit as e:  # compute_alpha exits if there are no files
+            raise FileNotFoundError(str(e)) from None
+    # both regions of the training must be in the outputs, also when alpha_den
+    # is 0 and not checked
+    for region in (num_region, den_region):
+        if region not in alphas:
+            raise ValueError(
+                f"Region {region} of the morphing not found in the outputs in {in_dir}"
+            )
+
+    to_check = [("morphing_alpha", alpha, num_region)]
+    if alpha_den:
+        to_check.append(("morphing_alpha_den", alpha_den, den_region))
+    errors = []
+    for name, value, region in to_check:
+        computed = alphas[region][2]
+        # the value printed in the table (print_table, 4 decimals)
+        rounded = float(f"{computed:.4f}")
+        msg = (
+            f"{name} = {value!r} vs N_ttbar / N_data = {computed!r} "
+            f"(table: {rounded}) in {region} ({in_dir})"
+        )
+        if float(value) not in (computed, rounded):
+            errors.append(msg)
+        else:
+            log(f"ttbar ratio check passed: {msg}")
+    if errors:
+        raise ValueError(
+            "The ttbar ratio does not match the PocketCoffea outputs of the training:\n  "
+            + "\n  ".join(errors)
+        )
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Compute alpha = N_ttbar / N_data per region from PocketCoffea outputs"
@@ -146,13 +210,19 @@ def main():
         cfg = OmegaConf.load(args.config)
         num_region, den_region = morphing_regions(cfg)
         regions = list(dict.fromkeys(regions + [num_region, den_region]))
-        if in_dir is None:
+        if in_dir is None and cfg.get("data_format", None) != "npy":
             in_dir = list(cfg.data_dirs)[0]
     elif args.print_values:
         parser.error("--print needs --config")
     in_dir = in_dir or "."
 
-    alphas = compute_alpha(in_dir, regions)
+    if args.config and cfg.get("data_format", None) == "npy":
+        from ml_pytorch.utils.npy_matrices import compute_alpha_npy
+
+        in_dir = cfg.npy_dir
+        alphas = compute_alpha_npy(cfg, [num_region, den_region])
+    else:
+        alphas = compute_alpha(in_dir, regions)
     for r in [num_region, den_region]:
         if r is not None and r not in alphas:
             sys.exit(f"Region {r} of the morphing not found in the outputs in {in_dir}")

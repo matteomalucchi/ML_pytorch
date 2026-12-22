@@ -91,6 +91,10 @@ Other useful keys:
 | `gpus` | comma-separated GPU indices; unset to run on CPU |
 | `seed` | seed for all the randomness (shuffling, splits, weight initialisation). Resumed trainings continue exactly as if they had not stopped |
 | `deterministic` | fully reproducible results on GPU too (slower) |
+| `clip_negative_weights` | set the negative event weights to 0 when loading the events (default `True`), before the weight normalisations and the class balancing, so that these use the same weights as the loss. Only with `negative_weights: clamp` |
+| `merge` | `mean` (default) or `median`: how the models (folds, or the trainings combined by `ml_onnx`) are combined, event by event. For the reweighting the ratio/morphing weight of every model is computed first and then combined |
+| `morphing_min_den_ratio` | multiclass morphing with `ml_kfold_merge` only (`--min-den-ratio`), needs `morphing_alpha_den`: the weight is 0 for the events with median over the folds of `(r1 - alpha_den r3) / r1` <= this value, where the denominator goes to 0 (default: no cut) |
+| `morphing_alpha`, `morphing_alpha_den` | multiclass morphing only: ttbar ratio `N_ttbar / N_data` of the numerator and denominator regions (from `ml_alpha`: full value or the 4-decimal value of its table), see [Boosted HH4b: multiclass background morphing](boosted_hh4b.md) |
 | `shuffle_train` | reshuffle the training events every epoch (default `False`) |
 | `data_on_gpu` | keep the whole dataset on the GPU for speed (default `True`); it falls back to RAM automatically if it does not fit |
 | `n_best_checkpoints` | how many best-epoch checkpoints to keep (default `5`, `0` keeps all) |

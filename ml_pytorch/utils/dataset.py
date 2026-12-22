@@ -22,6 +22,8 @@ from urllib.parse import urlsplit
 logger = logging.getLogger(__name__)
 
 from ml_pytorch.defaults.preprocess_variables_functions import functions_dict
+from ml_pytorch.utils.bkg_morphing import BkgMorphing, file_sha256, morphing_regions
+from ml_pytorch.utils import npy_matrices
 
 
 def parse_classes(cfg):
@@ -35,7 +37,11 @@ def parse_classes(cfg):
 
     Returns a list of dicts ordered by ``class_idx`` (0..C-1). Each dict has:
       ``name``, ``samples``, ``datasets``, ``regions``, ``lbl`` (user label),
-      ``class_idx`` (contiguous internal index used for training targets),
+      and ``class_idx`` (contiguous internal index used for training targets),
+      ``bkg_morphing_regions`` (regions whose events get the on-the-fly
+      background morphing weight, see bkg_morphing_onnx in default_configs.yml;
+      from the optional ``bkg_morphing`` key of the class, or
+      ``signal_bkg_morphing`` / ``background_bkg_morphing`` in the legacy layout),
       ``weight_column`` (column with the event weights, default ``weight``)
       and ``mask_large_weights`` (events with a weight above this value are
       removed; the class value overrides the global ``mask_large_weights``,
@@ -57,6 +63,9 @@ def parse_classes(cfg):
                     "regions": list(c.region),
                     "lbl": int(c.lbl),
                     "class_idx": idx,
+                    "bkg_morphing_regions": morphing_regions(
+                        c.get("bkg_morphing", None), list(c.region), name
+                    ),
                     "weight_column": c.get("weight_column", None) or "weight",
                     # a class can set its own threshold (or null to disable it)
                     "mask_large_weights": (
@@ -77,6 +86,11 @@ def parse_classes(cfg):
                 "regions": list(cfg.background_region),
                 "lbl": 0,
                 "class_idx": 0,
+                "bkg_morphing_regions": morphing_regions(
+                    cfg.get("background_bkg_morphing", None),
+                    list(cfg.background_region),
+                    "background",
+                ),
                 "weight_column": "weight",
                 "mask_large_weights": global_mask,
             }
@@ -89,11 +103,51 @@ def parse_classes(cfg):
                 "regions": list(cfg.signal_region),
                 "lbl": 1,
                 "class_idx": 1,
+                "bkg_morphing_regions": morphing_regions(
+                    cfg.get("signal_bkg_morphing", None),
+                    list(cfg.signal_region),
+                    "signal",
+                ),
                 "weight_column": "weight",
                 "mask_large_weights": global_mask,
             }
         )
     return classes
+
+
+def get_bkg_morphing(cfg, class_defs):
+    """The background morphing model (BkgMorphing) if any class asks for the
+    on-the-fly morphing weight, otherwise None."""
+    use = [c["name"] for c in class_defs if c["bkg_morphing_regions"]]
+    onnx_path = cfg.get("bkg_morphing_onnx", None)
+    if not use:
+        if onnx_path:
+            logger.warning(
+                "bkg_morphing_onnx is set but no class has bkg_morphing: "
+                "the morphing weight is not applied"
+            )
+        return None
+    if not onnx_path:
+        raise ValueError(
+            f"Classes {use} have bkg_morphing but bkg_morphing_onnx is not set"
+        )
+    if cfg.get("bkg_morphing_input_variables", None) is None:
+        raise ValueError("bkg_morphing_onnx needs bkg_morphing_input_variables")
+    if cfg.data_format not in ("parquet", "npy"):
+        raise ValueError("The on-the-fly bkg_morphing is only supported with data_format parquet or npy")
+    for c in class_defs:
+        if c["bkg_morphing_regions"]:
+            logger.info(
+                f"Class {c['name']}: applying the background morphing weight of "
+                f"{onnx_path} to the regions {c['bkg_morphing_regions']}"
+            )
+    return BkgMorphing(
+        onnx_path,
+        cfg.bkg_morphing_input_variables,
+        cfg.pad_value,
+        run2=cfg.run2,
+        event_column=cfg.get("bkg_morphing_event_column", "events_event"),
+    )
 
 
 def negative_weights_mode(cfg):
@@ -313,6 +367,22 @@ def log_sumw_per_dataset(weights_list, dataset_names, step, negative_weights="ke
         logger.info(f"sum of weights of dataset {name} {step}: {sumw}")
 
 
+def clip_negative_weights(weights, name):
+    """Set the negative event weights to 0, logging how many there are and
+    their sum. Done at loading, before any normalisation, so that the
+    normalisations and the class balancing use the same weights as the loss."""
+    weights = np.asarray(weights)
+    negative = weights < 0
+    n_neg = int(negative.sum())
+    if n_neg:
+        logger.info(
+            f"Dataset {name}: setting {n_neg} negative weights of {len(weights)} "
+            f"to 0 (sum of the negative weights {weights[negative].sum():.6g}, "
+            f"of all the weights {weights.sum():.6g})"
+        )
+    return np.where(negative, 0.0, weights).astype(weights.dtype, copy=False)
+
+
 def normalize_weights_per_dataset(
     weights_list, dataset_names, negative_weights="keep"
 ):
@@ -320,15 +390,21 @@ def normalize_weights_per_dataset(
     Normalize the weights of each dataset so that their sum, with the negative
     weights treated as in the loss (negative_weights), is 1 for each of them.
     Entries of weights_list belonging to the same dataset (e.g. multiple regions)
-    are normalized together.
+    are normalized together. All the datasets with "DATA" in their name are
+    normalized together, so that their total sum of weights is 1.
     """
     sumw_per_dataset = get_sumw_per_dataset(
         weights_list, dataset_names, negative_weights
     )
+    data_datasets = {d for d in dataset_names if "DATA" in d}
+    sumw_data = sum(sumw_per_dataset[name] for name in data_datasets)
 
     normalized_weights_list = []
     for w, name in zip(weights_list, dataset_names):
-        sumw = sumw_per_dataset[name]
+        if "DATA" not in name:
+            sumw = sumw_per_dataset[name]
+        else:
+            sumw = sumw_data
         if sumw <= 0:
             raise ValueError(
                 f"Sum of weights of dataset {name} is {sumw}, cannot normalize it to 1"
@@ -433,11 +509,23 @@ def get_variables(
     normalize_per_dataset=False,
     event_column=None,
     k_folds=0,
+    event_parity=None,
+    event_parity_column="events_event",
+    clip_negative=True,
+    bkg_morphing=None,
+    morphing_dirs=(),
+    npy_dir=None,
+    cut_sub_above_lead=False,
     weight_column="weight",
     negative_weights="keep",
     mask_large_weights=None,
 ):
     """Load the input features and weights for a single class.
+
+    The weights of the events of the parquet directories in ``morphing_dirs``
+    are multiplied by the background morphing weight evaluated with
+    ``bkg_morphing`` (a BkgMorphing), as PocketCoffea does for the *_postW
+    categories.
 
     ``class_label`` is the integer used as the per-event target (typically the
     internal class index 0..C-1).
@@ -453,7 +541,17 @@ def get_variables(
 
     If ``event_column`` is given, the k-fold index ``event % k_folds`` of each
     event is computed from that column, otherwise it is set to -1.
+
+    If ``event_parity`` is "even" or "odd", only the events with that parity of
+    the ``event_parity_column`` column are kept (parquet only).
+
+    With ``clip_negative`` the negative event weights are set to 0 right after
+    loading, before the normalisation of the weights.
     """
+    if event_parity not in (None, "even", "odd"):
+        raise ValueError(f"event_parity must be even, odd or null, got {event_parity}")
+    if event_parity is not None and data_format not in ("parquet", "npy"):
+        raise ValueError("event_parity is only supported with data_format parquet or npy")
     if data_format == "root":
         raise ValueError("Not updated for root format!")
         for i, file_name in enumerate(files):
@@ -463,13 +561,23 @@ def get_variables(
             variables_array = np.array(
                 [file[input].array(library="np") for input in input_variables]
             )
-    elif data_format == "parquet":
+    elif data_format in ("parquet", "npy"):
         # function to load input files from chunks of .parquet the structure here presupposes
         # that each directory contains a single region of a single dataset
         variables_array_list = []
         dataset_names = []
-        # here we loop over the directories
-        for i, file_name in enumerate(parquet_files):
+        if data_format == "npy":
+            if weight_column != "weight" or mask_large_weights is not None:
+                raise ValueError(
+                    "weight_column and mask_large_weights are not supported with data_format npy"
+                )
+            variables_array_list, dataset_names = get_variables_npy(
+                npy_dir, region_list, dataset_list, input_variables, preprocess_variables_functions, pad_value,
+                event_column, k_folds, event_parity, event_parity_column, clip_negative, cut_sub_above_lead,
+                bkg_morphing, morphing_dirs,
+            )
+        # here we loop over the directories (parquet only)
+        for i, file_name in enumerate(parquet_files if data_format == "parquet" else []):
             logger.info(f"Loading directory {file_name}")
 
             # here i select the corresponding dataset to the parquet directory I'm looking at
@@ -548,9 +656,19 @@ def get_variables(
                     f"of {file_name}"
                 )
             logger.info(f"Event weights read from the column {weight_column}")
+            apply_morphing = file_name in morphing_dirs
+            if apply_morphing:
+                missing_morph = [
+                    c for c in bkg_morphing.columns if c not in dataset.schema.names
+                ]
+                if missing_morph:
+                    raise ValueError(
+                        f"Columns {missing_morph} needed by the morphing model not "
+                        f"found in the parquet files of {file_name}"
+                    )
             # read the parquet files only once and only the needed columns
-            # (flat and jagged inputs, weight, fields to count the objects and
-            # event number for the k-fold split)
+            # (flat and jagged inputs, weight, fields to count the objects,
+            # event number for the k-fold split and morphing model inputs)
             columns = list(
                 dict.fromkeys(
                     [x for x in vars if x not in missing_counts]
@@ -558,10 +676,28 @@ def get_variables(
                     + list(count_fields.values())
                     + [weight_column]
                     + ([event_column] if event_column is not None else [])
+                    + ([event_parity_column] if event_parity is not None else [])
+                    + (bkg_morphing.columns if apply_morphing else [])
                 )
             )
+            if event_parity is not None and event_parity_column not in dataset.schema.names:
+                raise ValueError(
+                    f"Column {event_parity_column} (event_parity_column) needed for "
+                    f"event_parity not found in the parquet files of {file_name}"
+                )
             table = dataset.to_table(columns=columns, use_threads=True)
             jagged_variables_array = ak.from_arrow(table)
+            # keep only the even or odd events, before anything is derived from
+            # the columns, so that the inputs and the weights stay aligned
+            if event_parity is not None:
+                events = np.asarray(
+                    ak.to_numpy(jagged_variables_array[event_parity_column])
+                ).astype(np.int64)
+                keep = events % 2 == (0 if event_parity == "even" else 1)
+                logger.info(
+                    f"Keeping the {event_parity} events: {int(keep.sum())} of {len(keep)}"
+                )
+                jagged_variables_array = jagged_variables_array[keep]
             variables_array = jagged_variables_array[
                 [x for x in vars if x not in missing_counts]
             ]
@@ -597,12 +733,32 @@ def get_variables(
                     ](variables_array[k], *preprocess_variables_functions[k][1])
                     logger.info(f"vars_array[k] after {variables_array[k]}")
 
+            event_weights = np.asarray(
+                ak.to_numpy(jagged_variables_array[weight_column]), dtype=np.float64
+            )
+            if apply_morphing:
+                # evaluated after the event parity selection, on the same events
+                morph_weights = bkg_morphing.weights(jagged_variables_array)
+                logger.info(
+                    f"Background morphing weights of {file_name}: mean "
+                    f"{morph_weights.mean():.6g}, min {morph_weights.min():.6g}, "
+                    f"max {morph_weights.max():.6g}, negative "
+                    f"{int((morph_weights < 0).sum())} of {len(morph_weights)}; sum of "
+                    f"the event weights {event_weights.sum():.6g} before and "
+                    f"{(event_weights * morph_weights).sum():.6g} after the morphing"
+                )
+                event_weights = event_weights * morph_weights
+
             # add the weights normalized to mean 1
-            variables_array["weights"] = jagged_variables_array[weight_column] / (
+            variables_array["weights"] = event_weights / (
                 file["sum_genweights"][matching_dataset]
                 if matching_dataset in file["sum_genweights"]
                 else 1
             )
+            if clip_negative:
+                variables_array["weights"] = clip_negative_weights(
+                    ak.to_numpy(variables_array["weights"]), matching_dataset
+                )
 
             # add the kl value
             variables_array["kl"] = np.full(len(variables_array), kl_val)
@@ -872,6 +1028,10 @@ def get_variables(
         kl_values = [k[m] for k, m in zip(kl_values, entry_masks)]
         dataset_idx_values = [d[m] for d, m in zip(dataset_idx_values, entry_masks)]
 
+        if clip_negative:
+            weights = [
+                clip_negative_weights(w, name) for w, name in zip(weights, dataset_names)
+            ]
         if normalize_per_dataset:
             log_sumw_per_dataset(
                 weights,
@@ -1054,10 +1214,67 @@ def get_variables(
     return X, tot_lenght
 
 
+def get_variables_npy(
+    npy_dir, region_list, dataset_list, input_variables, preprocess_variables_functions, pad_value, event_column,
+    k_folds, event_parity, event_parity_column, clip_negative, cut_sub_above_lead, bkg_morphing=None, morphing_regions=(),
+):
+    """data_format npy: the per-dataset arrays of the parquet path (rows: input_variables, weights, kl, dataset_idx,
+    fold_id), from the matrices of npy_matrices. The weights are already divided by the sum of genweights. In the
+    regions of ``morphing_regions`` they are multiplied by the morphing weight of ``bkg_morphing``, as for parquet."""
+    if npy_dir is None:
+        raise ValueError("data_format npy needs npy_dir")
+    variables_array_list, dataset_names = [], []
+    for region in region_list:
+        matrix, event_dataset = npy_matrices.load_region(npy_dir, region, dataset_list, cut_sub_above_lead)
+        if event_parity is not None:
+            keep = matrix[event_parity_column].astype(np.int64) % 2 == (0 if event_parity == "even" else 1)
+            logger.info(f"Keeping the {event_parity} events: {int(keep.sum())} of {len(keep)}")
+            matrix, event_dataset = matrix[keep], event_dataset[keep]
+        for dataset_idx, dataset in enumerate(dataset_list):
+            m = matrix[event_dataset == dataset]
+            if len(m) == 0:
+                logger.warning(f"No events of {dataset} in {region}")
+                continue
+            if "kl" in dataset:
+                kl_val = extract_param_value(dataset, "kl")
+            elif "C2V" in dataset:
+                kl_val = extract_param_value(dataset, "C2V")
+            else:
+                kl_val = 9999.0
+            rows = []
+            for k in input_variables:
+                values = np.asarray(npy_matrices.column(m, k), dtype=np.float64)
+                if k in preprocess_variables_functions:
+                    logger.info(f"Applying preprocessing function {preprocess_variables_functions[k]} to variable {k}")
+                    values = np.asarray(functions_dict[preprocess_variables_functions[k][0]](values, *preprocess_variables_functions[k][1]))
+                rows.append(np.where(np.isnan(values), pad_value, values))
+            weights = np.asarray(m["weight"], dtype=np.float64)
+            if region in morphing_regions:
+                morph_weights = bkg_morphing.weights_matrix(m)
+                logger.info(
+                    f"Background morphing weights of {region} {dataset}: mean {morph_weights.mean():.6g}, min "
+                    f"{morph_weights.min():.6g}, max {morph_weights.max():.6g}, negative {int((morph_weights < 0).sum())} "
+                    f"of {len(morph_weights)}, zero {int((morph_weights == 0).sum())}; sum of the event weights "
+                    f"{weights.sum():.6g} before and {(weights * morph_weights).sum():.6g} after the morphing"
+                )
+                weights = weights * morph_weights
+            if clip_negative:
+                weights = clip_negative_weights(weights, dataset)
+            fold_id = get_fold_id({name: m[name] for name in m.dtype.names}, event_column, k_folds, len(m))
+            rows += [weights, np.full(len(m), kl_val), np.full(len(m), dataset_idx), fold_id]
+            variables_array_list.append(np.array(rows))
+            dataset_names.append(dataset)
+            logger.info(f"{region} {dataset}: {len(m)} events, sum of the weights {weights.sum():.6g}")
+    return variables_array_list, dataset_names
+
+
 def _find_class_files(cfg, class_def):
-    """Return (coffea_files, parquet_dirs) for a given class definition."""
+    """Return (coffea_files, parquet_dirs, morphing_dirs) for a given class
+    definition, ``morphing_dirs`` being the parquet directories of the regions
+    that get the background morphing weight."""
     coffea_files = []
     parquet_files = []
+    morphing_dirs = []
 
     if cfg.data_format == "root":
         for x in cfg.data_dirs:
@@ -1066,6 +1283,9 @@ def _find_class_files(cfg, class_def):
                 for sample in class_def["samples"]:
                     if sample in file and "SR" in file:
                         coffea_files.append(x + file)
+    elif cfg.data_format == "npy":
+        # the matrices are found by region and datasets (npy_matrices.find_matrix); the morphing is applied by region
+        morphing_dirs = list(class_def["bkg_morphing_regions"])
     elif cfg.data_format in ("coffea", "parquet"):
         for direct in cfg.data_dirs:
             if not os.path.isdir(direct):
@@ -1108,20 +1328,25 @@ def _find_class_files(cfg, class_def):
                     if entry.name in class_def["datasets"]:
                         for region in class_def["regions"]:
                             region_path = entry.path + "/" + region
-                            # with variations saved, read only the nominal one
+                            # with variations saved, read only the nominal one:
+                            # a folder of chunks, or one merged file nominal.parquet
                             if not cfg.novars:
                                 region_path += "/nominal"
-                                if not os.path.isdir(region_path):
+                                if os.path.isfile(region_path + ".parquet") and not os.path.isdir(region_path):
+                                    region_path += ".parquet"
+                                if not os.path.exists(region_path):
                                     raise FileNotFoundError(
                                         f"Nominal variation not found: {region_path}. "
                                         "Set novars: True if the parquet files are "
                                         "saved without variations."
                                     )
                             parquet_files.append(region_path)
+                            if region in class_def["bkg_morphing_regions"]:
+                                morphing_dirs.append(region_path)
     else:
         raise ValueError(f"Data format {cfg.data_format} not supported")
 
-    return coffea_files, parquet_files
+    return coffea_files, parquet_files, morphing_dirs
 
 
 def load_data(cfg, seed):
@@ -1167,11 +1392,13 @@ def load_data(cfg, seed):
             f"samples={c['samples']} datasets={c['datasets']} regions={c['regions']}"
         )
 
+    bkg_morphing = get_bkg_morphing(cfg, class_defs)
+
     # Load each class separately.
     X_per_class = []
     n_per_class = []
     for c in class_defs:
-        coffea_files, parquet_files = _find_class_files(cfg, c)
+        coffea_files, parquet_files, morphing_dirs = _find_class_files(cfg, c)
         logger.info(
             f"Class {c['name']} (idx={c['class_idx']}): coffea files {coffea_files}"
         )
@@ -1197,6 +1424,15 @@ def load_data(cfg, seed):
             cfg.normalize_weights_per_dataset and c["weight_column"] == "weight",
             event_column,
             k_folds,
+            cfg.get("event_parity", None),
+            cfg.get("event_parity_column", "events_event"),
+            # abs and keep need the signed weights
+            bool(cfg.get("clip_negative_weights", True))
+            and negative_weights_mode(cfg) == "clamp",
+            bkg_morphing,
+            morphing_dirs,
+            cfg.get("npy_dir", None),
+            bool(cfg.get("cut_sub_above_lead", False)),
             c["weight_column"],
             negative_weights_mode(cfg),
             c["mask_large_weights"],
@@ -1878,20 +2114,38 @@ KFOLD_CACHE_KEYS = [
     "kfold_split",
     "kfold_event_column",
     "pad_value",
+    "event_parity",
+    "event_parity_column",
+    "clip_negative_weights",
+]
+# on-the-fly background morphing: part of the hash only when set, so the
+# caches made before these options existed stay valid
+KFOLD_CACHE_OPTIONAL_KEYS = [
+    "signal_bkg_morphing",
+    "background_bkg_morphing",
+    "bkg_morphing_onnx",
+    "bkg_morphing_input_variables",
+    "bkg_morphing_event_column",
 ]
 
 
 def kfold_cache_hash(cfg):
     from omegaconf import OmegaConf
 
-    values = {
-        k: OmegaConf.to_container(cfg[k], resolve=True)
-        if OmegaConf.is_config(cfg.get(k, None))
-        else cfg.get(k, None)
-        for k in KFOLD_CACHE_KEYS
-    }
+    def value(k):
+        v = cfg.get(k, None)
+        return OmegaConf.to_container(v, resolve=True) if OmegaConf.is_config(v) else v
+
+    values = {k: value(k) for k in KFOLD_CACHE_KEYS}
+    if cfg.get("bkg_morphing_onnx", None):
+        values.update({k: value(k) for k in KFOLD_CACHE_OPTIONAL_KEYS})
+    if cfg.get("data_format", None) == "npy":
+        values.update({k: value(k) for k in ("npy_dir", "cut_sub_above_lead")})
     # the seed can be given as a string from the command line
     values["seed"] = int(values["seed"])
+    # a new morphing model written to the same path changes the weights
+    if values.get("bkg_morphing_onnx"):
+        values["bkg_morphing_onnx_sha256"] = file_sha256(values["bkg_morphing_onnx"])
     # changes the class weights (and the normalization per dataset)
     values["negative_weights"] = negative_weights_mode(cfg)
     return hashlib.sha256(

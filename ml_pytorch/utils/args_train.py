@@ -296,6 +296,22 @@ parser.add_argument(
     help="K-fold: build also the ONNX model of the average of the ratios of the outputs of the folds (reweighting)",
     action="store_true",
 )
+parser.add_argument(
+    "--merge",
+    default=None,
+    choices=["mean", "median"],
+    help="How the models (folds, or trainings in ml_onnx) are combined: mean or median of their outputs/weights",
+    type=str,
+)
+
+parser.add_argument(
+    "--optuna",
+    dest="optuna_trials",
+    default=None,
+    help="BDT only: number of Optuna trials of the hyperparameter search before the final training "
+    "(the optuna block of the config sets the search space and the other options)",
+    type=int,
+)
 
 # parser.print_help()
 args = parser.parse_args()

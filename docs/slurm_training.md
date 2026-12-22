@@ -6,6 +6,8 @@ Back to the [main README](../README.md).
 
 ```bash
 ./jobs/run_training.sh -c /full/path/config.yml -o /full/path/outdir [OPTIONS]
+
+Without `-o`, a config `configs/<type>/<path>.yml` of the repository writes to `out/kfold/<path>` (with `-k`), `out/bkg_reweighting/<path>` or `out/sig_bkg_classifier/<path>`. `--merge mean|median` overrides the `merge` of the config, and `--max-jobs N` limits the fold jobs running at the same time.
 ```
 
 ## Examples
@@ -84,6 +86,7 @@ The models are small, so the speed is limited by the data loading, not by the GP
 - A larger `batch_size` (e.g. 2048-8192) is the biggest speed-up, but changes the training: scale the learning rate accordingly.
 - One GPU per training is enough; using several GPUs for one training (`--gpus 0,1`) is usually slower. Use the GPUs to run several trainings at the same time (`-g`), several trainings can also share a GPU.
 - For large k-fold trainings, the limit is usually the RAM of the node; see [K-fold training](kfold_training.md).
+- After the trainings, the best ONNX models are combined with `ml_onnx --config <config>`: the input variables, `onnx_ratio`, `morphing_alpha(_den)` and `merge` are read from the config, and `--ratio`, `--merge` and `--alpha` override them.
 
 ## Legacy scripts
 

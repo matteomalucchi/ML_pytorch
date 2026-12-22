@@ -10,6 +10,7 @@ With k-fold training the events are split into K folds and K models are trained.
 k_folds: 5
 kfold_split: random          # random, or event (fold = event number % K)
 kfold_event_column: event    # column with the event number, for kfold_split: event
+merge: mean                  # combine the folds with their mean or median
 kfold_onnx: average          # which combined model is the final one, see below
 onnx_ratio: False            # True for background reweighting (builds the ratio model)
 weight_log_clamp: null       # optional bound on log(weight), e.g. 3.912 = ln 50
@@ -147,6 +148,8 @@ With `--prepare-job`, if a fold job fails the merge job stays pending forever (`
 | `kfold_onnx/kfold_<type>_<combination>.onnx` | the combined models |
 
 `<type>` is `classifier` (the scores), `morphing_ratio` (the reweighting weight, with `onnx_ratio: True` or `--ratio`) or `morphing_ttbar_subtracted` (the boosted multiclass morphing, see [Boosted HH4b](boosted_hh4b.md)).
+
+`merge` (`mean` or `median`) sets how the `average` model combines the folds. With `morphing_alpha` the weight is saved twice: `morphing_ttbar_subtracted` does not clip the numerator `r0 - alpha r2` (it can be negative), and `morphing_ttbar_subtracted_clipped` clips it to be >= 0 and is recorded as `final_onnx_clipped` in `kfold_summary.yml`. `weight_log_clamp` does not apply to these two.
 
 ### Choosing the final model (`kfold_onnx`)
 

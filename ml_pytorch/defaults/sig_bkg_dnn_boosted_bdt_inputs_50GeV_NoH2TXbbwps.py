@@ -2,7 +2,7 @@ from collections import OrderedDict
 
 dnn_input_variables = OrderedDict(
     {
-        "n_vbf_cand_jets": ["events", "nJetGoodVBFGood"],
+        "n_vbf_cand_jets": ["events", "nJetGoodVBF"],
         "vbf_cand_jets_pt_jet0": ["JetGoodVBFGood:0", "pt"],
         "vbf_cand_jets_eta_jet0": ["JetGoodVBFGood:0", "eta"],
         "vbf_cand_jets_phi_jet0": ["JetGoodVBFGood:0", "phi"],
@@ -26,7 +26,7 @@ dnn_input_variables = OrderedDict(
         "higgs1_reco_eta": ["HiggsLeading", "eta"],
         "higgs1_reco_phi": ["HiggsLeading", "phi"],
         # "higgs1_reco_mass": ["HiggsLeading", "mass"],
-        "higgs1_btag_dig": ["HiggsLeading", "btagBBTXbb_morph_5wp"],
+        "higgs1_btag_dig": ["HiggsLeading", "btagBBTXbb_rescaled_wp"],
         # "higgs1_btag_morph": ["HiggsLeading", "btagBBTXbb_morph"],
         "higgs1_centrality": ["HiggsLeading", "centrality"],
         "higgs2_reco_pt": ["HiggsSubLeading", "pt"],
@@ -34,7 +34,7 @@ dnn_input_variables = OrderedDict(
         "higgs2_reco_phi": ["HiggsSubLeading", "phi"],
         "higgs2_reco_mass": ["HiggsSubLeading", "mass"],
         # "higgs2_btag_dig": ["HiggsSubLeading", "btagBBTXbb"],
-        # "higgs2_btag_morph": ["HiggsSubLeading", "btagBBTXbb_morph_5wp"],
+        # "higgs2_btag_morph": ["HiggsSubLeading", "btagBBTXbb_rescaled_wp"],
         "higgs2_centrality": ["HiggsSubLeading", "centrality"],
         "higgs1_divHHmass": ["HiggsLeading", "divHHmass"],
         "higgs1byhiggs2pt": ["events", "HiggsLeadingByHiggsSubLeadingPt"],

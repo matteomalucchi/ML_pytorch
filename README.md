@@ -56,6 +56,7 @@ In a multi-class config, each class can read its event weights from its own colu
 ml_pytorch/
 ├── defaults/   # default config values, input-variable lists, preprocessing functions
 ├── models/     # DNN architectures, selected by name with ML_model
+├── gato/       # GATO categorisation of classifier outputs
 ├── scripts/    # command-line tools (ml_train, ml_sb, ml_onnx, ...)
 └── utils/      # dataset loading, training loop, learning-rate schedules
 configs/        # YAML configs, grouped by use case
@@ -73,6 +74,7 @@ docs/           # documentation
 | `ml_input_vars -c <config> -o <dir>` | plot the input variable distributions |
 | `ml_onnx` | combine the ONNX models of several trainings (`-ar` for reweighting) |
 | `ml_kfold_merge`, `ml_kfold_weight_diag` | merge / check a k-fold training (see [K-fold training](docs/kfold_training.md)) |
+| `ml_gato` | learn signal categories from the classifier outputs (see [GATO](docs/gato.md)) |
 | `ml_alpha -c <config>` | ttbar fraction for the boosted morphing (see [Boosted HH4b](docs/boosted_hh4b.md)) |
 
 ## Outputs of a training
