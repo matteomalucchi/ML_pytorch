@@ -1,0 +1,113 @@
+# Background morphing (2b -> 4b control region) on the 2024 ParkingHH data.
+#
+# 12_01_19: same as 12_01_15 plus the number of VBF jets in the inputs, on a new
+# PocketCoffea run that saves it.
+#
+# Run the 20 folds on 5 GPUs and merge them:
+#   ./jobs/run_training.sh -c <this config> -o <output dir> \
+#     -k 20 -g 5 --cpus 30 --mem-per-cpu 5000 --time 1-12:00:00 --ratio
+# Submitted by ~/run_holiday_trainings.sh
+input_variables: bkg_morphing_dnn_ggf_vbf_VBFvarsJetMasses_SelectedPair_NVBFjets_input_variables
+
+run2: False
+
+signal_sample: [DATA_ParkingHH]
+background_sample: [DATA_ParkingHH]
+
+signal_region: [4b_control_region]
+background_region: [2b_control_region_preW]
+
+signal_dataset:
+  [
+    DATA_ParkingHH_2024_EraC,
+    DATA_ParkingHH_2024_EraD,
+    DATA_ParkingHH_2024_EraE,
+    DATA_ParkingHH_2024_EraF,
+    DATA_ParkingHH_2024_EraG,
+    DATA_ParkingHH_2024_EraH,
+    DATA_ParkingHH_2024_EraI,
+  ]
+background_dataset:
+  [
+    DATA_ParkingHH_2024_EraC,
+    DATA_ParkingHH_2024_EraD,
+    DATA_ParkingHH_2024_EraE,
+    DATA_ParkingHH_2024_EraF,
+    DATA_ParkingHH_2024_EraG,
+    DATA_ParkingHH_2024_EraH,
+    DATA_ParkingHH_2024_EraI,
+  ]
+
+
+split_oversample: False
+
+# K-fold training: 20 folds assigned randomly (no event number needed). The
+# morphing weights are applied to the events of a separate, orthogonal region
+# (signal region), never used in the training, so the final
+# ONNX model is the geometric mean over the folds of the per-fold weights,
+# exp(mean_k (z1 - z0)), computed from the logits of every fold
+# (*_logdiff.onnx per fold, exported automatically by the model) and
+# bounded to [1/50, 50]
+# (weight_log_clamp = ln 50 = 3.912):
+# kfold_onnx/kfold_morphing_ratio_logaverage.onnx. The other combinations
+# (average, median and logmedian, all with the same bound) are
+# saved next to it, to be compared with ml_kfold_weight_diag.
+k_folds: 20
+kfold_split: random
+kfold_onnx: logaverage
+onnx_ratio: True
+# Bound on the log-weight far above any physical weight (exp(20) = 5e8). Without
+# it, the check of the merged models can fail for a float32 overflow on its
+# random inputs (seen in a test of 12_01_15). It does not change the weights.
+weight_log_clamp: 20
+
+# same model as 12_01_06 (DNN_softmax_reweight_model_maskedBN1D), which also
+# exports the per-fold log-weight z1 - z0 (*_logdiff.onnx)
+ML_model: DNN_softmax_reweight_model_maskedBN1D_logdiff
+
+data_format: parquet
+
+# batch size 16384 (1024 in 12_01_13): only 0.8% of the events are 4b, so a
+# batch of 1024 has ~8 of them, which carry half of the loss (class weight ~65).
+# The gradient is then very noisy and the training stays on a plateau until the
+# learning rate is small. With 16384 there are ~125 4b events per batch.
+batch_size: 16384
+epochs: 150
+
+learning_rate: 1e-3
+# 3 epochs of linear warm-up, then cosine decay to 1e-5 at the last epoch
+learning_rate_schedule: w3_cosine01
+
+early_stopping: True
+patience: 20
+min_delta: 1e-4
+
+eval_param: "loss"
+
+# reshuffle the training events at every epoch
+shuffle_train: True
+
+# With the k-folding the test dataset is the fold (1/20 of the events) and the
+# other events are split into training and validation with the ratio
+# train_fraction : val_fraction (10% for validation is ~5.7M events). The sum
+# of the fractions is the fraction of events read, so it is kept at 1.
+train_fraction: 0.9
+val_fraction: 0.1
+test_fraction: 0.0
+
+# The datasets of a fold do not fit in the 11 GB of a GTX 1080 Ti: they are
+# then kept in RAM and the batches are sliced there and copied to the GPU
+# (much faster than the DataLoaders).
+data_on_gpu: False
+
+# padded entries (e.g. add_jet1pt in events without a 5th jet) are excluded
+# from the MaskedBatchNorm1d statistics and flagged by the pad indicators
+pad_value: -999.0
+pad_fill_value: 0.0
+pad_indicators: True
+
+
+data_dirs: [/work/mmalucch/out_hh4b/VBF/spanet_12_01_19_Nobtag_DATA_DNNVarsJetMassesNVBF_2024_parking_presel_ptreg/]
+# set explicitly, since the entry in the config.json of data_dirs changes every
+# time a new morphing is applied there
+parquet_dir: /pnfs/psi.ch/cms/trivcat/store/user/mmalucch/out_hh4b/VBF/spanet_12_01_19_Nobtag_DATA_DNNVarsJetMassesNVBF_2024_parking_presel_ptreg/merged_parquet_files/

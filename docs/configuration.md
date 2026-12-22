@@ -125,6 +125,7 @@ Models are in `ml_pytorch/models/` and are selected with `ML_model` (the file na
 | `DNN_model` | binary, single sigmoid output |
 | `DNN_softmax_reweight_model` | binary, two softmax outputs (background reweighting) |
 | `DNN_softmax_reweight_model_maskedBN1D*` | as above, ignoring padded objects in the batch norm |
+| `DNN_softmax_reweight_model_maskedBN1D_logdiff_ResNetSteps` | as `..._maskedBN1D_logdiff`, with 3 residual blocks (512 nodes) and 12 learnable steps for each input, for steps in the 2b/4b ratio such as the VBF jet $\eta$ at 2.5 |
 | `DNN_multiclass_model` | multi-class |
 
 To add your own model, create a new file in `ml_pytorch/models/` (copy `DNN_multiclass_model.py` as a starting point). It must contain:
